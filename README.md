@@ -29,6 +29,10 @@ the camera's decisions and all image processing live in a Rust core ([`rust/`](r
 ## Download
 Get the latest APK from [Releases](../../releases). Test builds are marked as *pre-release*.
 
+Each release has two APKs. `OmniCam-<version>.apk` is the one for almost every phone (64-bit ARM, anything from
+roughly 2017 on). `OmniCam-<version>-32bit.apk` is only for old 32-bit phones. In Obtainium, set the APK filter to
+`OmniCam-[0-9.]+\.apk` so it always picks the 64-bit file.
+
 From 0.3.5 on, releases are optimized (R8) and signed with a permanent key, so future updates install over the
 previous version. Versions up to 0.3.4 were debug builds with a temporary key (installed as a separate app,
 package `app.omnicam.dev`): uninstall that one once. Your photos and videos stay in your gallery.
@@ -37,7 +41,7 @@ package `app.omnicam.dev`): uninstall that one once. Your photos and videos stay
 | Feature | Inspired by |
 |---|---|
 | Photo, video and QR modes | GrapheneOS Camera |
-| NIGHT mode: 5–10 frames are aligned (globally, then per 64×64 tile) and averaged; parts that moved between frames come from one frame only, so people and cars don't leave ghosts. Dark scenes are brightened to a night-photo look; bright, contrasty scenes are shot one stop darker and the shadows lifted afterwards, so skies and lamps keep their detail. Takes about 2 s, hold the phone still | Google HDR+ / Night Sight |
+| NIGHT mode: 5–10 frames are aligned and averaged. Alignment follows the hand's shift and slight rotation, then each 64×64 tile is fine-tuned to the pixel; parts that moved between frames come from one frame only, so people and cars don't leave ghosts, and leftover colour noise is smoothed without bleeding across edges. Dark scenes are brightened to a night-photo look; bright, contrasty scenes are shot one stop darker and the shadows lifted afterwards, so skies and lamps keep their detail. Takes about 2 s, hold the phone still | Google HDR+ / Night Sight |
 | QR/barcode scanner (rxing, a Rust port of ZXing; no Play Services; never opens links automatically). Reads white-on-black codes, product barcodes held either way, and refocuses every 2 s for close-up codes | GrapheneOS Camera, Aperture |
 | Strips device identifiers from JPEG EXIF. Location is off by default; when you turn it on, photos get a live position (never one older than 15 minutes), and it is never passed to other apps that ask OmniCam for a photo | GrapheneOS Camera, Aperture |
 | Manual ISO, shutter speed, focus, white balance presets, EV compensation | Open Camera, FreeDcam, Native Camera |
