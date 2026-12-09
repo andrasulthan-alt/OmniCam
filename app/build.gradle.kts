@@ -3,6 +3,8 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val emulatorBuild = project.hasProperty("omnicam.emulator")
+
 android {
     namespace = "app.omnicam"
     compileSdk = 37
@@ -13,12 +15,26 @@ android {
         targetSdk = 37
         versionCode = 27
         versionName = "0.6.0"
-        // Real phones only: drops the x86/x86_64 emulator copies of CameraX's small native helper.
-        // The emulator smoke test (-Pomnicam.emulator=true) adds x86_64 back for its debug build.
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-            if (project.hasProperty("omnicam.emulator")) abiFilters += "x86_64"
+        // The emulator smoke test (-Pomnicam.emulator=true) builds one APK that also runs on x86_64.
+        if (emulatorBuild) {
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         }
+    }
+
+    // One APK per CPU type instead of one fat APK: each phone downloads only its own native code.
+    // arm64-v8a is the main download; armeabi-v7a is for old 32-bit phones. No x86 (no such phones).
+    splits {
+        abi {
+            isEnable = !emulatorBuild
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
+    // The UI is English only: drop the translations bundled inside AndroidX/Compose libraries.
+    androidResources {
+        localeFilters += listOf("en")
     }
 
     // Permanent release key, supplied by CI from GitHub Secrets (never committed to the repo).
