@@ -221,8 +221,9 @@ fun CameraScreen(
                         }
                         val u = engine.ui.value   // live value: several slide events arrive between frames
                         val r = u.ranges ?: return@detectTransformGestures
-                        val evOk = u.mode == Mode.PHOTO || u.mode.isVideo
-                        if (u.focusRing == null || !evOk || !r.evSupported || r.evMax <= r.evMin) return@detectTransformGestures
+                        val evOk = u.mode == Mode.PHOTO || u.mode == Mode.NIGHT || u.mode.isVideo
+                        // No brightness changes while a NIGHT burst is being collected
+                        if (u.focusRing == null || !evOk || u.busy || !r.evSupported || r.evMax <= r.evMin) return@detectTransformGestures
                         val pxPerStep = evDragPx / (r.evMax - r.evMin)
                         evCarry += -pan.y   // up = brighter
                         val steps = (evCarry / pxPerStep).toInt()
@@ -279,6 +280,15 @@ fun CameraScreen(
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
+            if (ui.mode == Mode.NIGHT && ui.busy && ui.countdown == 0) {
+                // NIGHT burst: the frames are collected over a second or two
+                Text(
+                    "HOLD STILL  ${(ui.nightProgress * 100).toInt().coerceIn(0, 100)}%",
+                    color = Color.White, fontSize = 18.sp, fontFamily = Dot,
+                    modifier = Modifier.align(Alignment.Center)
+                        .clip(RoundedCornerShape(8.dp)).background(PanelBg).padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
             if (ui.recording) {
                 // Time-lapse: real time recorded, plus the automatic speed and the clip length so far
                 val lapseInfo = if (ui.mode == Mode.TIMELAPSE) {
@@ -324,6 +334,7 @@ fun CameraScreen(
                     }
                     Mode.SLOWMO -> SlowMoPanel(ui, engine)
                     Mode.TIMELAPSE -> TimelapsePanel(ui)
+                    Mode.NIGHT -> NightPanel()
                     else -> {}
                 }
             }
@@ -355,7 +366,8 @@ fun CameraScreen(
             // Mode picker: spreads evenly when the tabs fit, and scrolls sideways (keeping the active mode
             // in view) on narrow screens or with large display/font sizes, so no mode is ever cut off.
             val modes = if (lockedMode != null) listOf(lockedMode) else Mode.entries.filter {
-                it != Mode.SLOWMO || ui.slowMoOk || ui.mode == Mode.SLOWMO
+                (it != Mode.SLOWMO || ui.slowMoOk || ui.mode == Mode.SLOWMO) &&
+                    (it != Mode.NIGHT || app.omnicam.core.Native.loaded)
             }
             val modeScroll = rememberScrollState()
             LaunchedEffect(ui.mode, modeScroll.maxValue) {
@@ -469,6 +481,8 @@ private fun TopBar(
             if (!single) {
                 Chip(if (ui.burst == 1) "Burst 1" else "Burst ${ui.burst}", ui.burst != 1, compact = true) { engine.cycleBurst() }
             }
+        } else if (ui.mode == Mode.NIGHT) {
+            Chip(if (ui.timer == 0) "⏱ Off" else "⏱ ${ui.timer}s", ui.timer != 0, compact = true) { engine.cycleTimer() }
         } else if (ui.hasFlash) {
             Chip(if (ui.torch) "🔦 On" else "🔦 Off", ui.torch, compact = true) { engine.toggleTorch() }
         } else if (ui.front && ui.mode.isVideo) {
@@ -555,7 +569,7 @@ private fun ShutterButton(ui: CamUi, engine: CameraEngine) {
 private fun FocusBox(ui: CamUi, active: Boolean) {
     val ring = ui.focusRing ?: return
     val r = ui.ranges
-    val evOk = (ui.mode == Mode.PHOTO || ui.mode.isVideo) && r != null && r.evSupported && r.evMax > r.evMin
+    val evOk = (ui.mode == Mode.PHOTO || ui.mode == Mode.NIGHT || ui.mode.isVideo) && r != null && r.evSupported && r.evMax > r.evMin
     val density = LocalDensity.current
     val box = 72.dp
     val line = 120.dp
@@ -649,7 +663,4 @@ private fun openUri(ctx: Context, uri: Uri) {
     }
 }
 
-private fun formatTime(ms: Long): String {
-    val s = ms / 1000
-    return "%02d:%02d".format(java.util.Locale.US, s / 60, s % 60)
-}
+private fun formatTime(ms: Long): String = app.omnicam.core.Core.time(ms)

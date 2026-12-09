@@ -213,6 +213,15 @@ fun SlowMoPanel(ui: CamUi, engine: CameraEngine) {
     }
 }
 
+/** NIGHT mode: no settings; the burst size and exposure are chosen from the scene. */
+@Composable
+fun NightPanel() {
+    Text(
+        "Night & HDR · several frames are merged · hold still for about 2 s",
+        color = Color.White.copy(alpha = 0.65f), fontSize = 12.sp,
+    )
+}
+
 /** TIME-LAPSE mode: no settings, like the iPhone. Speed adapts automatically. */
 @Composable
 fun TimelapsePanel(ui: CamUi) {

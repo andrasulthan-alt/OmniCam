@@ -23,8 +23,6 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.hypot
 
 /**
  * Indikator level horizon. Aplikasi terkunci potret, jadi cukup akselerometer:
@@ -43,11 +41,10 @@ fun LevelOverlay(modifier: Modifier = Modifier) {
         var smooth = 0f
         val listener = object : SensorEventListener {
             override fun onSensorChanged(e: SensorEvent) {
-                val x = e.values[0]; val y = e.values[1]
-                val flat = hypot(x, y) < 3f            // ponsel menghadap atas/bawah
-                val deg = Math.toDegrees(atan2(x, y).toDouble()).toFloat()
-                valid = !flat && abs(deg) <= 30f
-                smooth += (deg - smooth) * 0.2f          // low-pass
+                // Roll, smoothing and visibility (hidden flat or past 30°) come from the Rust core
+                val (next, ok) = app.omnicam.core.Core.level(e.values[0], e.values[1], smooth)
+                smooth = next
+                valid = ok
                 if (abs(smooth - roll) > 0.15f) roll = smooth
             }
             override fun onAccuracyChanged(s: Sensor?, accuracy: Int) {}
