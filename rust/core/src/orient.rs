@@ -36,7 +36,7 @@ pub fn rotation_for(deg: i32, current: i32) -> Option<i32> {
         return None;
     }
     let cur = device_degrees(current);
-    let dist = (((deg - cur + 540) % 360) - 180).abs();
+    let dist = (((deg as i64 - cur as i64 + 540) % 360) - 180).abs();
     if dist < 65 {
         return None;
     }

@@ -18,7 +18,30 @@ pub struct Luma<'a> {
     pub pixel_stride: usize,
 }
 
-impl Luma<'_> {
+impl<'a> Luma<'a> {
+    /// The same plane with its size cut to what the buffer can hold: no more rows than the buffer
+    /// reaches and no wider than a row (for a camera plane, nothing changes). A wrong size or
+    /// stride then cannot make the loops run for ages; reads stay bounds-checked either way.
+    pub fn fitted(&self) -> Luma<'a> {
+        let (rs, ps) = (self.row_stride.max(1), self.pixel_stride.max(1));
+        let rows = if self.data.is_empty() {
+            0
+        } else {
+            self.data.len().div_ceil(rs)
+        };
+        let width = self
+            .width
+            .min((rs / ps).max(1))
+            .min(self.data.len().div_ceil(ps));
+        Luma {
+            data: self.data,
+            width,
+            height: self.height.min(rows),
+            row_stride: rs,
+            pixel_stride: ps,
+        }
+    }
+
     #[inline]
     fn at(&self, x: usize, y: usize) -> i32 {
         self.data
@@ -30,6 +53,7 @@ impl Luma<'_> {
 
 /// Average brightness (0..255) of a luma plane, sampled every 16th pixel in both directions.
 pub fn mean_luma(y: &Luma) -> f32 {
+    let y = &y.fitted();
     let (mut sum, mut n) = (0u64, 0u64);
     let mut py = 8;
     while py < y.height {
@@ -59,7 +83,8 @@ pub fn overlay_size(w: usize, h: usize, rot: i32) -> (usize, usize) {
 }
 
 /// Fills `hist` (BINS entries) and, when `overlay` is given, writes ARGB colours into it
-/// (size from [overlay_size], cleared first). Returns true if any overlay pixel was set.
+/// (size from [overlay_size] of the [Luma::fitted] plane, cleared first; a shorter overlay just
+/// gets fewer pixels). Returns true if any overlay pixel was set.
 pub fn analyze(
     y: &Luma,
     rot: i32,
@@ -69,6 +94,7 @@ pub fn analyze(
     hist: &mut [i32],
     mut overlay: Option<&mut [u32]>,
 ) -> bool {
+    let y = &y.fitted();
     hist.iter_mut().for_each(|h| *h = 0);
     let (cols, rows) = (y.width / STEP, y.height / STEP);
     let (out_w, out_h) = overlay_size(y.width, y.height, rot);
@@ -194,5 +220,65 @@ mod tests {
         let mut ov = vec![0u32; 64];
         assert!(analyze(&y, 0, false, true, false, &mut hist, Some(&mut ov)));
         assert!(ov.iter().all(|p| *p == 0 || *p == PEAK_COLOR));
+    }
+
+    #[test]
+    fn camera_planes_and_bad_sizes() {
+        // padded rows at exact capacity; every rotation and mirroring stays inside the overlay
+        let (w, h, rs) = (203usize, 97usize, 224usize);
+        let data: Vec<u8> = (0..(h - 1) * rs + w)
+            .map(|i| (i * 37 % 256) as u8)
+            .collect();
+        let y = Luma {
+            data: &data,
+            width: w,
+            height: h,
+            row_stride: rs,
+            pixel_stride: 1,
+        };
+        assert_eq!(y.fitted().width, w);
+        assert_eq!(y.fitted().height, h);
+        for rot in [0, 90, 180, 270, 45, -90] {
+            for mirror in [false, true] {
+                let (ow, oh) = overlay_size(w, h, rot);
+                let mut ov = vec![0u32; ow * oh];
+                let mut hist = vec![0; BINS];
+                analyze(&y, rot, true, true, mirror, &mut hist, Some(&mut ov));
+                assert_eq!(hist.iter().sum::<i32>() as usize, (w / 4) * (h / 4));
+                // a too-short overlay and histogram are fine too
+                let mut short = vec![0u32; 7];
+                let mut few = vec![0; 3];
+                analyze(&y, rot, true, true, mirror, &mut few, Some(&mut short));
+            }
+        }
+        // sizes larger than the buffer: no panic, and no endless loop
+        let huge = Luma {
+            data: &data,
+            width: usize::MAX / 2,
+            height: usize::MAX / 2,
+            row_stride: 1,
+            pixel_stride: 1,
+        };
+        let f = huge.fitted();
+        assert!(f.width <= 1 && f.height <= data.len());
+        let mut hist = vec![0; BINS];
+        analyze(&huge, 90, true, true, true, &mut hist, None);
+        let _ = mean_luma(&huge);
+        let tiny = Luma {
+            data: &data[..3],
+            width: 1,
+            height: 1,
+            row_stride: 0,
+            pixel_stride: 0,
+        };
+        assert!(!analyze(
+            &tiny,
+            0,
+            true,
+            true,
+            false,
+            &mut hist,
+            Some(&mut [])
+        ));
     }
 }

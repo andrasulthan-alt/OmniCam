@@ -158,11 +158,13 @@ pub fn slowmo_start_failed(
 /// Orientation hint for a Camera2 slow-motion file. `device_deg` is the display rotation the
 /// phone is held at (Surface.ROTATION_* in degrees: 0, 90, 180, 270).
 pub fn orientation_hint(sensor: i32, front: bool, device_deg: i32) -> i32 {
-    if front {
-        (sensor + device_deg).rem_euclid(360)
+    let (sensor, device) = (sensor as i64, device_deg as i64);
+    let deg = if front {
+        sensor + device
     } else {
-        (sensor - device_deg).rem_euclid(360)
-    }
+        sensor - device
+    };
+    deg.rem_euclid(360) as i32
 }
 
 #[cfg(test)]

@@ -197,4 +197,232 @@ mod tests {
             r#"{"ev":0.0,"frames":10,"night":true}"#
         );
     }
+
+    /// Every op the app calls, with the keys and value types Core.kt sends.
+    const OPS: &[&str] = &[
+        "core.version",
+        "format.quality",
+        "format.awb",
+        "format.aperture",
+        "format.shutter",
+        "format.time",
+        "format.lens",
+        "format.ev",
+        "manual.iso_at",
+        "manual.iso_frac",
+        "manual.exp_at",
+        "manual.exp_frac",
+        "manual.clamp_ev",
+        "video.target_bitrate",
+        "video.quality_for_size",
+        "video.slowmo_bitrate",
+        "video.timelapse_bitrate",
+        "video.stabilization_safe",
+        "video.stream_fallback",
+        "video.slowmo_start_failed",
+        "video.orientation_hint",
+        "orient.rotation_for",
+        "orient.level",
+        "lapse.encoder_size",
+        "orient.surface_degrees",
+        "privacy.scrub_tags",
+        "privacy.output_allowed",
+        "night.plan",
+    ];
+
+    #[test]
+    fn garbage_never_panics_and_always_returns_json() {
+        let keys = [
+            "quality",
+            "mode",
+            "f",
+            "ns",
+            "ms",
+            "id",
+            "mm",
+            "index",
+            "step",
+            "min",
+            "max",
+            "iso",
+            "supported",
+            "fps",
+            "ten_bit",
+            "w",
+            "h",
+            "realtime",
+            "compat",
+            "video",
+            "attempts",
+            "rates",
+            "retried",
+            "sensor",
+            "front",
+            "device_deg",
+            "deg",
+            "current",
+            "x",
+            "y",
+            "smooth",
+            "rotation",
+            "keep_gps",
+            "scheme",
+            "authority",
+            "port",
+            "mean_luma",
+            "ev_supported",
+            "own_package",
+        ];
+        let values = [
+            "null",
+            "0",
+            "-1",
+            "1",
+            "2147483647",
+            "-2147483648",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "1e308",
+            "-1e308",
+            "0.5",
+            "true",
+            "\"\"",
+            "\"UHD\"",
+            "[]",
+            "[1,2,null]",
+            "{}",
+            "{\"fps\":60}",
+        ];
+        for op in OPS {
+            for args in ["", "null", "[]", "{", "\"x\"", "{}"] {
+                let out = call(op, args);
+                assert!(
+                    serde_json::from_str::<Value>(&out).is_ok(),
+                    "{op} {args}: {out}"
+                );
+            }
+            for v in values {
+                let all: String = keys
+                    .iter()
+                    .map(|k| format!("\"{k}\":{v}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let out = call(op, &format!("{{{all}}}"));
+                assert!(
+                    serde_json::from_str::<Value>(&out).is_ok(),
+                    "{op} {v}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn answers_have_the_shapes_core_kt_parses() {
+        let v = |op: &str, args: &str| -> Value { serde_json::from_str(&call(op, args)).unwrap() };
+        // str(): one JSON string
+        for (op, args) in [
+            ("format.quality", r#"{"quality":"UHD"}"#),
+            ("format.awb", r#"{"mode":5}"#),
+            ("format.aperture", r#"{"f":1.8}"#),
+            ("format.shutter", r#"{"ns":1000000}"#),
+            ("format.time", r#"{"ms":61000}"#),
+            ("format.lens", r#"{"id":"0","mm":24.0}"#),
+            ("video.quality_for_size", r#"{"w":1920,"h":1080}"#),
+        ] {
+            assert!(v(op, args).is_string(), "{op}");
+        }
+        // int() / long(): a number (or null for "none")
+        for (op, args) in [
+            ("manual.iso_at", r#"{"f":0.5,"min":50,"max":3200}"#),
+            (
+                "manual.exp_at",
+                r#"{"f":0.5,"min":100000,"max":1000000000}"#,
+            ),
+            (
+                "manual.clamp_ev",
+                r#"{"index":3,"min":-6,"max":6,"supported":true}"#,
+            ),
+            (
+                "video.target_bitrate",
+                r#"{"quality":"FHD","fps":30,"ten_bit":false}"#,
+            ),
+            (
+                "video.slowmo_bitrate",
+                r#"{"w":1920,"h":1080,"fps":240,"realtime":null,"compat":false}"#,
+            ),
+            ("video.timelapse_bitrate", r#"{"w":1920,"h":1080}"#),
+            (
+                "video.orientation_hint",
+                r#"{"sensor":90,"front":false,"device_deg":270}"#,
+            ),
+            ("orient.rotation_for", r#"{"deg":90,"current":0}"#),
+            ("orient.surface_degrees", r#"{"rotation":1}"#),
+        ] {
+            assert!(v(op, args).is_i64(), "{op}");
+        }
+        // float(): a plain number Kotlin's toFloatOrNull reads
+        for (op, args) in [
+            ("manual.iso_frac", r#"{"iso":400,"min":50,"max":3200}"#),
+            (
+                "manual.exp_frac",
+                r#"{"ns":1000000,"min":100000,"max":1000000000}"#,
+            ),
+        ] {
+            let out = call(op, args);
+            assert!(out.parse::<f32>().is_ok(), "{op}: {out}");
+        }
+        // bool(): exactly true / false
+        assert_eq!(
+            call("video.stabilization_safe", r#"{"quality":null,"fps":30}"#),
+            "true"
+        );
+        assert_eq!(
+            call("privacy.output_allowed", r#"{"scheme":"content"}"#),
+            "false"
+        );
+        // arrays and objects
+        let lvl = v("orient.level", r#"{"x":0.0,"y":9.81,"smooth":0.0}"#);
+        assert!(lvl[0].is_f64() && lvl[1].is_boolean());
+        let tags = v("privacy.scrub_tags", r#"{"keep_gps":false}"#);
+        assert!(tags.as_array().unwrap().iter().all(Value::is_string));
+        let es = v("lapse.encoder_size", r#"{"w":1920,"h":1080}"#);
+        assert!(es.as_array().unwrap().iter().all(Value::is_i64));
+        let plan = v("night.plan", r#"{"mean_luma":30.5,"ev_supported":true}"#);
+        assert!(plan["frames"].is_u64() && plan["ev"].is_f64() && plan["night"].is_boolean());
+        let fb = v(
+            "video.stream_fallback",
+            r#"{"video":{"stab":true,"stab_ok":true,"fps":60,"hdr":false,"quality":null,"qualities":[]},"attempts":0}"#,
+        );
+        assert!(fb["stab"].is_boolean() && fb["fps"].is_i64() && fb["hdr"].is_boolean());
+        assert!(fb.get("quality").is_some() && fb.get("qualities").is_some());
+        for step in ["storage", "camera", "session", "encoder"] {
+            let p = v(
+                "video.slowmo_start_failed",
+                &format!(
+                    r#"{{"step":"{step}","retried":true,"compat":true,"fps":240,"rates":[120,240]}}"#
+                ),
+            );
+            let action = p["action"].as_str().unwrap();
+            assert!(["retry", "compat", "lower", "unsupported"].contains(&action));
+            if action == "retry" || action == "lower" {
+                assert!(p["message"].is_string());
+            }
+            if action == "lower" {
+                assert_eq!(p["fps"], 120);
+            }
+        }
+        // the extreme values Kotlin could send do not wrap into nonsense
+        assert_eq!(
+            call(
+                "video.orientation_hint",
+                r#"{"sensor":2147483647,"front":true,"device_deg":2147483647}"#
+            ),
+            ((2 * 2147483647i64) % 360).to_string()
+        );
+        // 2147483647 mod 360 = 127: held sideways
+        assert_eq!(
+            call("orient.rotation_for", r#"{"deg":2147483647,"current":0}"#),
+            "3"
+        );
+    }
 }
