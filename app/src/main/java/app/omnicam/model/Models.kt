@@ -7,12 +7,10 @@ import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import androidx.camera.core.ImageCapture
 import androidx.camera.video.Quality
-import kotlin.math.ln
-import kotlin.math.pow
-import kotlin.math.roundToInt
+import app.omnicam.core.Core
 
 enum class Mode(val label: String) {
-    PHOTO("PHOTO"), PRO("PRO"), VIDEO("VIDEO"), SLOWMO("SLO-MO"), TIMELAPSE("TIME-LAPSE"), QR("QR");
+    PHOTO("PHOTO"), NIGHT("NIGHT"), PRO("PRO"), VIDEO("VIDEO"), SLOWMO("SLO-MO"), TIMELAPSE("TIME-LAPSE"), QR("QR");
 
     val isVideo: Boolean get() = this == VIDEO || this == SLOWMO || this == TIMELAPSE
 }
@@ -43,38 +41,31 @@ enum class GridType(val label: String) {
 }
 
 
-fun qualityLabel(q: Quality): String = when (q) {
-    Quality.UHD -> "4K"
-    Quality.FHD -> "1080p"
-    Quality.HD -> "720p"
-    Quality.SD -> "480p"
-    else -> q.toString()
+/** CameraX quality constant ⇄ name used by the Rust core. */
+fun qualityName(q: Quality?): String? = when (q) {
+    Quality.UHD -> "UHD"
+    Quality.FHD -> "FHD"
+    Quality.HD -> "HD"
+    Quality.SD -> "SD"
+    else -> null
 }
 
-fun awbLabel(mode: Int): String = when (mode) {
-    CaptureRequest.CONTROL_AWB_MODE_AUTO -> "Auto"
-    CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT -> "Incandescent"
-    CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT -> "Fluorescent"
-    CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT -> "Warm fluorescent"
-    CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT -> "Daylight"
-    CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT -> "Cloudy"
-    CaptureRequest.CONTROL_AWB_MODE_TWILIGHT -> "Twilight"
-    CaptureRequest.CONTROL_AWB_MODE_SHADE -> "Shade"
-    else -> "WB $mode"
+fun qualityOf(name: String?): Quality? = when (name) {
+    "UHD" -> Quality.UHD
+    "FHD" -> Quality.FHD
+    "HD" -> Quality.HD
+    "SD" -> Quality.SD
+    else -> null
 }
 
-/** Format kecepatan rana: 1/250 atau 0.5s / 2s */
-fun formatAperture(f: Float): String = if (f <= 0f) "—" else "f/" + ("%.1f".format(java.util.Locale.US, f))
+fun qualityLabel(q: Quality): String = Core.qualityLabel(qualityName(q) ?: q.toString())
 
-fun formatShutter(ns: Long): String {
-    if (ns <= 0) return "—"
-    val sec = ns / 1_000_000_000.0
-    return if (sec >= 0.5) {
-        if (sec >= 10) "${sec.roundToInt()}s" else "%.1fs".format(java.util.Locale.US, sec)
-    } else {
-        "1/${(1.0 / sec).roundToInt()}"
-    }
-}
+fun awbLabel(mode: Int): String = Core.awbLabel(mode)
+
+/** 1/250, 0.5s, 2s; f/1.8 (always with a dot) */
+fun formatAperture(f: Float): String = Core.aperture(f)
+
+fun formatShutter(ns: Long): String = Core.shutter(ns)
 
 data class LensOption(
     val id: String,
@@ -82,8 +73,7 @@ data class LensOption(
     /** Ekuivalen 35mm dalam mm; 0 jika tidak diketahui */
     val eqMm: Float,
 ) {
-    val label: String
-        get() = if (eqMm > 0f) "${eqMm.roundToInt()}mm" else "Cam $id"
+    val label: String = Core.lensLabel(id, eqMm)
 }
 
 data class ManualState(
@@ -120,21 +110,14 @@ data class ManualRanges(
 
     val manualFocus: Boolean get() = minFocusDiopter > 0f
 
-    fun isoAt(f: Float): Int =
-        (isoMin * (isoMax.toFloat() / isoMin).pow(f)).roundToInt().coerceIn(isoMin, isoMax)
+    // Log-scale slider positions (each step the same number of stops), computed in the Rust core
+    fun isoAt(f: Float): Int = Core.isoAt(f, isoMin, isoMax)
 
-    fun isoFrac(iso: Int): Float =
-        if (isoMax <= isoMin) 0f
-        else (ln(iso.toFloat() / isoMin) / ln(isoMax.toFloat() / isoMin)).coerceIn(0f, 1f)
+    fun isoFrac(iso: Int): Float = Core.isoFrac(iso, isoMin, isoMax)
 
-    fun expAt(f: Float): Long =
-        (expMinNs * (expMaxNs.toDouble() / expMinNs).pow(f.toDouble())).toLong()
-            .coerceIn(expMinNs, expMaxNs)
+    fun expAt(f: Float): Long = Core.expAt(f, expMinNs, expMaxNs)
 
-    fun expFrac(ns: Long): Float =
-        if (expMaxNs <= expMinNs) 0f
-        else (ln(ns.toDouble() / expMinNs) / ln(expMaxNs.toDouble() / expMinNs))
-            .toFloat().coerceIn(0f, 1f)
+    fun expFrac(ns: Long): Float = Core.expFrac(ns, expMinNs, expMaxNs)
 }
 
 data class ScopeSettings(
@@ -202,6 +185,8 @@ data class CamUi(
     val recording: Boolean = false,
     val paused: Boolean = false,
     val recordedMs: Long = 0L,
+    /** NIGHT: share of the burst collected so far (0 = not capturing). */
+    val nightProgress: Float = 0f,
 
     val lastUri: Uri? = null,
     /** Newest photo or video OmniCam saved before this session, shown in the thumbnail until the first shot. */
