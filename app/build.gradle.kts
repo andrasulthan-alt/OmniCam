@@ -68,9 +68,11 @@ android {
         compose = true
     }
 
-    // The Rust core (libomnicam.so) is stored compressed: smaller APK download
+    // Native code (the Rust core) and app code (dex) are stored compressed: with minSdk 30 Gradle
+    // would otherwise store both uncompressed, which makes the download about a third bigger.
     packaging {
         jniLibs { useLegacyPackaging = true }
+        dex { useLegacyPackaging = true }
     }
 
     // Do not embed the Google-encrypted dependency metadata block (not needed; F-Droid friendly).
