@@ -3,3 +3,6 @@
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn javax.annotation.**
 -dontwarn org.jetbrains.annotations.**
+
+# The Rust core calls back into nothing, but its JNI entry points must keep their names
+-keepclasseswithmembernames class app.omnicam.core.Native { native <methods>; }

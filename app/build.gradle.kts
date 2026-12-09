@@ -11,8 +11,8 @@ android {
         applicationId = "app.omnicam"
         minSdk = 30          // Android 11+: zoom ratio API, MediaStore relative path, modern Camera2
         targetSdk = 37
-        versionCode = 26
-        versionName = "0.5.0"
+        versionCode = 27
+        versionName = "0.6.0"
         // Real phones only: drops the x86/x86_64 emulator copies of CameraX's small native helper.
         // The emulator smoke test (-Pomnicam.emulator=true) adds x86_64 back for its debug build.
         ndk {
@@ -52,6 +52,11 @@ android {
         compose = true
     }
 
+    // The Rust core (libomnicam.so) is stored compressed: smaller APK download
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+    }
+
     // Do not embed the Google-encrypted dependency metadata block (not needed; F-Droid friendly).
     dependenciesInfo {
         includeInApk = false
@@ -73,5 +78,19 @@ dependencies {
     implementation(libs.androidx.compose.material3)
 
     implementation(libs.bundles.camerax)
-    implementation(libs.zxing.core)   // Apache-2.0, tanpa Google Play Services
 }
+
+// The Rust core (rust/) is built with cargo-ndk into src/main/jniLibs before Gradle runs (see the CI
+// workflow and README). Stop early with a clear message instead of shipping an APK without it.
+val checkRustCore by tasks.registering {
+    val lib = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libomnicam.so")
+    doLast {
+        if (!lib.asFile.exists()) {
+            throw GradleException(
+                "libomnicam.so is missing. Build the Rust core first:\n" +
+                    "  cd rust && cargo ndk -t arm64-v8a -t armeabi-v7a -P 30 -o ../app/src/main/jniLibs build --release -p omnicam-android"
+            )
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(checkRustCore) }
