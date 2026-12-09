@@ -27,6 +27,37 @@ jobs:
       - name: Accept Android SDK licenses (AGP downloads platform 37 automatically)
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
+      # The Rust core (rust/): checks and tests on the runner, then libomnicam.so for each phone ABI
+      - name: Set up Rust (version pinned in rust/rust-toolchain.toml)
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Check and test the Rust core
+        working-directory: rust
+        run: |
+          cargo fmt --all --check
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Build the Rust core for Android
+        working-directory: rust
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -P 30 -o ../app/src/main/jniLibs build --release -p omnicam-android
+          ls -l ../app/src/main/jniLibs/*/
+          # 16 KB page alignment (Android 15+ devices)
+          readelf -lW ../app/src/main/jniLibs/arm64-v8a/libomnicam.so | awk '$1=="LOAD" && $NF!="0x4000" {bad=1} END {exit bad}'
+
       # gradle-wrapper.jar is not committed, so use Gradle directly
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
