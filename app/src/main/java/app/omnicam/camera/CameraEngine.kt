@@ -37,8 +37,6 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.CameraEffect
-import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCase
 import androidx.camera.core.ZoomState
@@ -59,6 +57,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
+import app.omnicam.core.Core
 import app.omnicam.model.CamUi
 import app.omnicam.model.FocusRing
 import app.omnicam.model.LensOption
@@ -69,6 +68,8 @@ import app.omnicam.model.QrHit
 import app.omnicam.model.Readout
 import app.omnicam.model.ScopeSettings
 import app.omnicam.model.SlowMoUi
+import app.omnicam.model.qualityName
+import app.omnicam.model.qualityOf
 import app.omnicam.storage.MediaOutput
 import app.omnicam.storage.Prefs
 import kotlinx.coroutines.CoroutineScope
@@ -83,8 +84,8 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -97,18 +98,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/**
- * Satu-satunya pemilik sesi kamera.
- *
- * Arsitektur: CameraX (stabil, kompatibel banyak perangkat) + Camera2Interop untuk kontrol
- * manual (ISO/rana/fokus/WB). Binding dibuat per-mode seperti GrapheneOS Camera:
- *  FOTO/PRO : Preview + ImageCapture (+ ImageAnalysis di PRO)
- *  VIDEO    : Preview + VideoCapture
- *  QR       : Preview + ImageAnalysis
- */
-@OptIn(ExperimentalCamera2Interop::class)
-/** See the comment at the stream-sharing decision in tryBind(). */
-private const val SHARE_4K_STREAM = false
 
 /** Largest default photo size, matching stock apps' binned 12 MP output (16:9 / 4:3 / 12.5 MP variants fit). */
 private const val STOCK_PHOTO_MAX_PIXELS = 16_800_000L
@@ -122,6 +111,18 @@ private const val GYRO_NOISE_RAD_S = 0.05
 private const val HS_OPEN_GAP_MS = 600L
 private const val HS_RETRY_DELAY_MS = 900L
 
+/**
+ * Satu-satunya pemilik sesi kamera.
+ *
+ * Arsitektur: CameraX (stabil, kompatibel banyak perangkat) + Camera2Interop untuk kontrol
+ * manual (ISO/rana/fokus/WB). Binding dibuat per-mode seperti GrapheneOS Camera:
+ *  FOTO/PRO : Preview + ImageCapture (+ ImageAnalysis di PRO)
+ *  VIDEO    : Preview + VideoCapture
+ *  QR       : Preview + ImageAnalysis
+ *  NIGHT    : Preview + ImageAnalysis (full-size frames for the multi-frame merge)
+ * Decisions and pixel work are done by the Rust core (app.omnicam.core / rust/).
+ */
+@OptIn(ExperimentalCamera2Interop::class)
 class CameraEngine(private val app: Application, private val prefs: Prefs) {
 
     val ui = MutableStateFlow(CamUi())
@@ -198,6 +199,9 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     private var rotation = Surface.ROTATION_0
     private var activeFormat = PhotoFormat.JPEG
     private var lapseAnalysis: ImageAnalysis? = null
+    /** NIGHT: full-size frames for the multi-frame merge (rust/core/src/merge.rs). */
+    private var nightAnalysis: ImageAnalysis? = null
+    private val night = NightCapture { p -> ui.update { it.copy(nightProgress = p) } }
     /** Use cases this engine bound. A second OmniCam window (a photo request from another app) can unbind them. */
     private var boundCases: List<UseCase> = emptyList()
     /** RAW / RAW+JPEG chosen in PRO; PHOTO cannot save RAW, so visiting PHOTO must not forget it. */
@@ -217,27 +221,16 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     private val orientation = object : OrientationEventListener(app) {
         override fun onOrientationChanged(o: Int) {
             if (o == OrientationEventListener.ORIENTATION_UNKNOWN) return
-            // Only switch once clearly past the diagonal (45° + 20°), so a slightly tilted phone does
-            // not flip photos between portrait and landscape (GrapheneOS keeps a dead zone too)
-            val curDeg = when (rotation) {
-                Surface.ROTATION_270 -> 90
-                Surface.ROTATION_180 -> 180
-                Surface.ROTATION_90 -> 270
-                else -> 0
-            }
-            if (kotlin.math.abs(((o - curDeg + 540) % 360) - 180) < 65) return
-            val r = when (o) {
-                in 45..134 -> Surface.ROTATION_270
-                in 135..224 -> Surface.ROTATION_180
-                in 225..314 -> Surface.ROTATION_90
-                else -> Surface.ROTATION_0
-            }
+            // Switches only once clearly past the diagonal (45° + 20°), so a slightly tilted phone does
+            // not flip photos between portrait and landscape (decided in the Rust core, orient.rs)
+            val r = Core.rotationFor(o, rotation) ?: return
             if (r != rotation) {
                 rotation = r
                 imageCapture?.targetRotation = r
                 videoCapture?.targetRotation = r
                 // The recorder locks the rotation at its first frame, so only update it between clips
                 if (!lapse.isRecording) lapseAnalysis?.targetRotation = r
+                if (captureJob?.isActive != true) nightAnalysis?.targetRotation = r
             }
         }
     }
@@ -433,7 +426,10 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
                     // sensors (tap hold, orientation, location) that only matter on screen
                     recording?.stop()
                     if (lapse.isRecording) stopTimelapse()
-                    if (ui.value.countdown > 0 || burstRunning) cancelCapture()
+                    // NIGHT: stop a burst still collecting frames; one already merging is finished and saved
+                    if (ui.value.countdown > 0 || burstRunning || (ui.value.mode == Mode.NIGHT && ui.value.nightProgress < 1f)) {
+                        if (captureJob?.isActive == true) cancelCapture()
+                    }
                     releaseTapMetering(force = true)
                     orientation.disable()
                     stopLocation()
@@ -466,8 +462,10 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         if (hs.isActive) runCatching { closeHighSpeed() }
         scope.cancel()
         io.shutdown()
+        runCatching { analysisExec.execute { qrAnalyzer.release() } }
         analysisExec.shutdown()
         runCatching { lapse.release() }
+        runCatching { night.release() }
         // Only our own use cases: another OmniCam window may be using the camera right now
         runCatching { provider?.unbind(*boundCases.toTypedArray()) }
         cameraReturn?.let { cb ->
@@ -610,13 +608,17 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
                 s.video.quality?.takeIf { it in qs } ?: qs.firstOrNull()
             }
             val fps0 = if (s.video.fps == 60 && info.supportedFrameRateRanges.any { it.upper >= 60 }) 60 else 30
-            val stabSafe = s.mode == Mode.VIDEO && q0 != Quality.UHD && fps0 != 60
+            val stabSafe = s.mode == Mode.VIDEO && Core.stabilizationSafe(qualityName(q0), fps0)
             val usePreviewStab = s.video.stab && previewStabOk && stabSafe
             val useVideoStab = s.video.stab && !previewStabOk && videoStabOk && stabSafe
 
             val previewBuilder = Preview.Builder()
                 .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio).build())
             Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(captureCb)
+            if (s.mode == Mode.NIGHT) nightFpsRange(info)?.let {
+                // Longer exposures per frame in the dark: let auto-exposure drop the frame rate
+                Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+            }
             if (usePreviewStab) previewBuilder.setPreviewStabilizationEnabled(true)
             else if (s.mode != Mode.VIDEO) previewBuilder.setPreviewStabilizationEnabled(false)   // full photo field of view
 
@@ -626,6 +628,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
             imageCapture = null
             videoCapture = null
             lapseAnalysis = null
+            nightAnalysis = null
             var newFormats = ui.value.formats
             var newFormat = s.format
             var newVideo = s.video
@@ -703,6 +706,25 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
                     )
                 }
 
+                Mode.NIGHT -> {
+                    // Full-size YUV frames next to the viewfinder (guaranteed for LIMITED and better
+                    // cameras), at most ~12 MP like PHOTO: binned sensor output is the cleanest base.
+                    cases += ImageAnalysis.Builder()
+                        .setTargetRotation(rotation)
+                        .setResolutionSelector(
+                            ResolutionSelector.Builder()
+                                .setAspectRatioStrategy(ratio)
+                                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                                .setResolutionFilter { sizes, _ ->
+                                    sizes.filter { it.width.toLong() * it.height <= STOCK_PHOTO_MAX_PIXELS }.ifEmpty { sizes }
+                                }
+                                .build()
+                        )
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                        .build()
+                        .also { nightAnalysis = it; it.setAnalyzer(night.executor, night) }
+                }
                 Mode.QR -> cases += buildAnalysis(qrAnalyzer, Size(1280, 960))
                 Mode.SLOWMO -> {} // bound separately in bindSlowMo()
                 Mode.TIMELAPSE -> {
@@ -726,26 +748,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
 
             p.unbindAll()
             unbound = true
-            // 4K video: let Preview and VideoCapture share ONE camera stream (via a pass-through
-            // effect targeting both). The viewfinder then shows the same clean frames that go to the
-            // encoder, instead of a second full-size stream that some camera drivers (e.g. custom ROMs)
-            // corrupt with torn/smeared rows while recording.
-            // First attempt only; if the device rejects the shared stream, the retry binds normally.
-            // Disabled: measured on a Galaxy S9+ (Exynos 9810), routing 4K through the GPU (both CameraX's
-            // OverlayEffect and OmniCam's minimal PassThroughEffect) drops the recording to ~24 fps, while the
-            // plain two-stream path records a steady 30 fps. A smooth recording matters more than a clean
-            // viewfinder, so 4K uses the plain path. PassThroughEffect is kept for future per-device use.
-            val shareStream = SHARE_4K_STREAM && withAnalysis && s.mode == Mode.VIDEO &&
-                newVideo.quality == Quality.UHD && videoCapture != null
-            val cam = if (shareStream) {
-                val group = UseCaseGroup.Builder().apply {
-                    cases.forEach { addUseCase(it) }
-                    addEffect(passThroughEffect())
-                }.build()
-                p.bindToLifecycle(o, selector, group)
-            } else {
-                p.bindToLifecycle(o, selector, *cases.toTypedArray())
-            }
+            val cam = p.bindToLifecycle(o, selector, *cases.toTypedArray())
             camera = cam
             boundCases = cases.toList()
 
@@ -795,6 +798,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         imageCapture = null
         videoCapture = null
         lapseAnalysis = null
+        nightAnalysis = null
     }
 
     private var stateLive: LiveData<CameraState>? = null
@@ -884,32 +888,20 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     private fun onStreamConfigRejected() {
         val s = ui.value
         val v = s.video
-        val next = when {
-            streamFallbacks >= 4 || s.mode != Mode.VIDEO -> null
-            v.stab && v.stabOk -> v.copy(stab = false)
-            v.fps == 60 -> v.copy(fps = 30)
-            v.hdr -> v.copy(hdr = false)
-            v.quality != Quality.FHD && Quality.FHD in v.qualities -> v.copy(quality = Quality.FHD)
-            else -> null
-        }
+        val next = if (s.mode != Mode.VIDEO) null else Core.streamFallback(
+            v.stab, v.stabOk, v.fps, v.hdr, qualityName(v.quality), v.qualities.mapNotNull { qualityName(it) }, streamFallbacks,
+        )
         streamFallbacks++
         if (next != null) {
-            ui.update { it.copy(video = next) }
+            val q = if (next.isNull("quality")) v.quality else qualityOf(next.optString("quality")) ?: v.quality
+            ui.update {
+                it.copy(video = v.copy(stab = next.optBoolean("stab", v.stab), fps = next.optInt("fps", v.fps), hdr = next.optBoolean("hdr", v.hdr), quality = q))
+            }
             toast("Not supported on this camera with these settings; adjusted.")
             rebind()
         } else toast("The camera rejected these settings.")
     }
 
-    private var effect: PassThroughEffect? = null
-
-    /** A minimal GL copy whose only job is to make Preview + VideoCapture share one camera stream. */
-    private fun passThroughEffect(): PassThroughEffect {
-        effect?.let { return it }
-        val proc = PassThroughProcessor { err -> toast("Preview pipeline error: ${err.message}") }
-        return PassThroughEffect(CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE, proc) { err ->
-            toast("Preview pipeline error: ${err.message}")
-        }.also { effect = it }
-    }
 
     /**
      * Video bitrate targets at or slightly above flagship stock camera apps (measured on the Galaxy S20
@@ -917,27 +909,12 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
      * falls back to the device's encoder profile, which on some phones and custom ROMs is lower.
      * More bits = fewer compression artifacts (blocky shadows, smeared fine detail), larger files.
      */
-    private fun targetBitrate(q: Quality?, fps: Int, tenBit: Boolean): Int? {
-        val base = when (q) {
-            Quality.UHD -> 48_000_000
-            Quality.FHD -> 18_000_000
-            Quality.HD -> 10_000_000
-            Quality.SD -> 5_000_000
-            else -> return null
-        }
-        var b = base.toLong()
-        if (fps >= 60) b = b * 3 / 2
-        if (tenBit) b = b * 5 / 4
-        return b.coerceAtMost(100_000_000L).toInt()
-    }
+    private fun targetBitrate(q: Quality?, fps: Int, tenBit: Boolean): Int? =
+        Core.targetBitrate(qualityName(q), fps, tenBit)
 
     // ───────────────────────── Camera2 slow motion ─────────────────────────
 
-    private fun qualityFor(s: Size): Quality = when {
-        s.height >= 1080 || s.width >= 1920 -> Quality.FHD
-        s.height >= 720 || s.width >= 1280 -> Quality.HD
-        else -> Quality.SD
-    }
+    private fun qualityFor(s: Size): Quality = qualityOf(Core.qualityForSize(s.width, s.height)) ?: Quality.SD
 
     /** Switches from CameraX to OmniCam's own Camera2 high-speed recorder. The UI then shows a SurfaceView. */
     private fun enterCamera2SlowMo(p: ProcessCameraProvider, caps: HighSpeedCaps) {
@@ -1148,12 +1125,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         if (!hs.previewRunning) { toast("Slow motion is getting ready, try again in a moment"); return }
         ui.update { it.copy(busy = true) }
         val epoch = hsEpoch
-        hs.deviceRotationDegrees = when (rotation) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
+        hs.deviceRotationDegrees = Core.surfaceDegrees(rotation)
         hs.startRecording { err ->
             ui.update { it.copy(busy = false) }
             if (epoch != hsEpoch) return@startRecording   // slow motion was closed meanwhile
@@ -1182,32 +1154,32 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     private fun onHighSpeedStartFailed(step: String) {
         val camId = hsCaps?.cameraId ?: return
         val s = ui.value
-        // Only an encoder that rejects the retimed file is helped by compatibility mode; a camera or
-        // session failure is not, and must not switch it on for good.
-        if (step == "storage") { toast("Could not create the video file. Is the storage full?"); return }
-        if (step == "camera") { toast("Slow motion could not start, please try again"); return }
-        // A rejected [viewfinder + recorder] session is helped by a lower frame rate, not by compatibility mode
-        if (step != "session" && !hsStartRetried && !hs.compatRecorder) {
-            hsStartRetried = true
-            hs.compatRecorder = true
-            quirks.edit().putBoolean(slowMoCompatKey(camId), true).apply()
-            toast("Retrying slow motion in compatibility mode…")
-            scope.launch {
-                delay(HS_RETRY_DELAY_MS)   // let the preview session come back first
-                if (ui.value.mode == Mode.SLOWMO && ui.value.slowMo.camera2 && hs.isActive && !hs.isRecording) {
-                    toggleHighSpeedRecording()
+        // Which fallback fits which failure is decided in the Rust core (video.rs)
+        val plan = Core.slowMoStartFailed(step, hsStartRetried, hs.compatRecorder, s.slowMo.fps, s.slowMo.rates)
+        when (plan.optString("action")) {
+            "compat" -> {
+                hsStartRetried = true
+                hs.compatRecorder = true
+                quirks.edit().putBoolean(slowMoCompatKey(camId), true).apply()
+                toast("Retrying slow motion in compatibility mode…")
+                scope.launch {
+                    delay(HS_RETRY_DELAY_MS)   // let the preview session come back first
+                    if (ui.value.mode == Mode.SLOWMO && ui.value.slowMo.camera2 && hs.isActive && !hs.isRecording) {
+                        toggleHighSpeedRecording()
+                    }
                 }
             }
-            return
-        }
-        hsStartRetried = false
-        val lower = s.slowMo.rates.filter { it < s.slowMo.fps }.maxOrNull()
-        if (lower != null) {
-            toast("${s.slowMo.fps} fps cannot record on this phone. Switched to $lower fps, press record again.")
-            ui.update { it.copy(slowMo = it.slowMo.copy(fps = lower)) }
-            rebind()
-        } else {
-            slowMoUnsupported(camId, "recording failed at the $step step")
+            "lower" -> {
+                hsStartRetried = false
+                toast(plan.optString("message"))
+                ui.update { it.copy(slowMo = it.slowMo.copy(fps = plan.optInt("fps", it.slowMo.fps))) }
+                rebind()
+            }
+            "unsupported" -> {
+                hsStartRetried = false
+                slowMoUnsupported(camId, "recording failed at the $step step")
+            }
+            else -> toast(plan.optString("message", "Slow motion could not start, please try again"))
         }
     }
 
@@ -1327,7 +1299,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
                     ).build()
                 )
             } else c2.clearCaptureRequestOptions()
-            val q = if (r != null && r.evSupported) s.ev.coerceIn(r.evMin, r.evMax) else 0
+            val q = if (r != null) Core.clampEv(s.ev, r.evMin, r.evMax, r.evSupported) else 0
             cam.cameraControl.setExposureCompensationIndex(q)
             return
         }
@@ -1360,7 +1332,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         // With manual exposure (AE off) the flash cannot fire and only delays the shot
         imageCapture?.flashMode = if (m.exposureManual && r.manualSensor) ImageCapture.FLASH_MODE_OFF else s.flash
         // Each camera has its own range: an index from another lens would be rejected silently
-        val ev = if (r.evSupported) m.evIndex.coerceIn(r.evMin, r.evMax) else 0
+        val ev = Core.clampEv(m.evIndex, r.evMin, r.evMax, r.evSupported)
         if (ev != m.evIndex) ui.update { it.copy(manual = it.manual.copy(evIndex = ev)) }
         cam.cameraControl.setExposureCompensationIndex(if (m.exposureManual) 0 else ev)
     }
@@ -1679,6 +1651,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     fun onShutter() {
         when (ui.value.mode) {
             Mode.PHOTO, Mode.PRO -> capturePhoto()
+            Mode.NIGHT -> captureNight()
             Mode.VIDEO, Mode.SLOWMO -> toggleRecording()
             Mode.TIMELAPSE -> toggleTimelapse()
             Mode.QR -> {}
@@ -1729,10 +1702,81 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     private var burstRunning = false
 
     private fun cancelCapture() {
+        night.cancel()
         captureJob?.cancel()
         burstRunning = false
         screenFlashActive.value = false
         ui.update { it.copy(countdown = 0, busy = false) }
+    }
+
+    /** Frame-rate range for NIGHT: the one that allows the slowest frames (longest exposure). */
+    private fun nightFpsRange(info: androidx.camera.core.CameraInfo): Range<Int>? = runCatching {
+        Camera2CameraInfo.from(info)
+            .getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.filter { it.upper >= 15 }
+            ?.minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
+    }.getOrNull()
+
+    /**
+     * NIGHT shot: plan the burst from the scene's brightness (Rust core), darken it a stop for
+     * bright scenes so highlights survive, collect and merge the frames, save the JPEG.
+     */
+    private fun captureNight() {
+        if (captureJob?.isActive == true) {
+            if (ui.value.countdown > 0) cancelCapture()   // a running burst finishes; it only takes ~2 s
+            return
+        }
+        val cam = camera ?: return
+        if (nightAnalysis == null) return
+        captureJob = scope.launch {
+            val s0 = ui.value
+            val r = s0.ranges
+            var evChanged = false
+            ui.update { it.copy(busy = true, nightProgress = 0f) }
+            try {
+                for (t in s0.timer downTo 1) {
+                    ui.update { it.copy(countdown = t) }
+                    delay(1000)
+                }
+                ui.update { it.copy(countdown = 0) }
+                val plan = Core.nightPlan(night.meanLuma, r?.evSupported == true)
+                val ev0 = ui.value.ev   // brightness as set when the burst starts (after the countdown)
+                var shift = 0f
+                var settle = 0L
+                if (plan.ev != 0f && r != null && r.evSupported && r.evStep > 0f) {
+                    val idx = Core.clampEv(ev0 + kotlin.math.round(plan.ev / r.evStep).toInt(), r.evMin, r.evMax, true)
+                    shift = (idx - ev0) * r.evStep
+                    if (idx != ev0) {
+                        runCatching { cam.cameraControl.setExposureCompensationIndex(idx) }
+                        evChanged = true
+                        settle = 600   // let auto-exposure reach the new level before collecting
+                    }
+                }
+                play(MediaActionSound.SHUTTER_CLICK)
+                val result = withTimeoutOrNull(15_000) {
+                    suspendCancellableCoroutine<NightCapture.Result?> { cont ->
+                        night.capture(plan.frames, shift, plan.night, settle) { res -> if (cont.isActive) cont.resume(res) }
+                        cont.invokeOnCancellation { night.cancel() }
+                    }
+                }
+                if (result == null) {
+                    night.cancel()
+                    toast("Night photo failed. Hold the phone still and try again.")
+                    return@launch
+                }
+                val st = prefs.settings.value
+                val loc = if (st.geotag && !external) currentLocation() else null
+                val mirror = st.mirrorFront && s0.front
+                val uri = withContext(Dispatchers.IO) {
+                    MediaOutput.saveJpeg(app, result.jpeg, MediaOutput.stamp(), "NIGHT", result.rotationDegrees, loc, mirror)
+                }
+                if (uri != null) ui.update { it.copy(lastUri = uri) } else toast("Could not save the night photo")
+            } finally {
+                if (evChanged) runCatching { cam.cameraControl.setExposureCompensationIndex(ui.value.ev) }
+                ui.update { it.copy(busy = false, countdown = 0, nightProgress = 0f) }
+                if (rebindPending) mainHandler.post { rebindIfPending() }
+            }
+        }
     }
 
     private suspend fun takeOne(ic: ImageCapture, format: PhotoFormat) = suspendCancellableCoroutine<Unit> { cont ->

@@ -25,6 +25,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import app.omnicam.core.Core
 import app.omnicam.storage.MediaOutput
 import java.util.concurrent.Executor
 
@@ -327,10 +328,7 @@ class HighSpeedRecorder(private val ctx: Context) {
             }
             r.setVideoSize(sz.width, sz.height)
             r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            val rot = deviceRotationDegrees
-            r.setOrientationHint(
-                if (frontFacing) (sensorOrientation + rot) % 360 else (sensorOrientation - rot + 360) % 360
-            )
+            r.setOrientationHint(Core.orientationHint(sensorOrientation, frontFacing, deviceRotationDegrees))
             r.prepare()
             recorder = r
             recorderSurface = r.surface
@@ -350,16 +348,8 @@ class HighSpeedRecorder(private val ctx: Context) {
      * high-speed profile tells what its encoder handles in real time; scale that to 30 fps playback.
      * Otherwise use 20 Mbps at most, as in Google's official sample.
      */
-    private fun bitrateFor(s: Size): Int {
-        val cap = when {
-            s.height >= 1080 || s.width >= 1920 -> 20_000_000
-            s.height >= 720 || s.width >= 1280 -> 16_000_000
-            else -> 8_000_000
-        }
-        if (compatRecorder) return cap
-        val rt = realTimeProfileBitrate(s) ?: return cap
-        return (rt.toLong() * 30 / fps.coerceAtLeast(30)).toInt().coerceIn(6_000_000, cap)
-    }
+    private fun bitrateFor(s: Size): Int =
+        Core.slowMoBitrate(s.width, s.height, fps, if (compatRecorder) null else realTimeProfileBitrate(s), compatRecorder)
 
     private fun realTimeProfileBitrate(s: Size): Int? {
         val id = cameraId ?: return null

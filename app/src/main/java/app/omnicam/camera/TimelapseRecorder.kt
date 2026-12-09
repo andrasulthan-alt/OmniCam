@@ -15,6 +15,8 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import app.omnicam.core.Core
+import app.omnicam.core.Native
 import app.omnicam.storage.MediaOutput
 import java.io.File
 import java.io.RandomAccessFile
@@ -36,6 +38,9 @@ import java.util.concurrent.Executors
  *  - On stop, the kept frames are written to an MP4 at 30 fps.
  * If an encoder refuses to make every frame a key frame, frames are never dropped (the clip then
  * simply keeps growing, at a speed that still doubles every 40 s of output).
+ *
+ * Stabilisation (a crop window that moves against hand shake), deflicker and the copy of each
+ * frame into the encoder run in the Rust core (rust/core/src/lapse.rs).
  */
 class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
 
@@ -70,15 +75,9 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     private var encW = 0
     private var encH = 0
 
-    // Stabilisation (global motion between sampled frames, smoothed path, moving crop window)
+    // Native stabiliser + deflicker state (rust/core/src/lapse.rs); 0 = none yet
     private var margin = 0
-    private var prevHalf: IntArray? = null
-    private var prevEighth: IntArray? = null
-    private var pathX = 0f; private var pathY = 0f        // accumulated scene motion (px)
-    private var smoothX = 0f; private var smoothY = 0f    // low-passed path
-    // Deflicker (weighted moving average of frame brightness)
-    private val lumaHistory = ArrayDeque<Float>()
-    private val lut = ByteArray(256)
+    private var stab = 0L
 
     companion object {
         const val START_INTERVAL_MS = 500L       // 2 frames per second of real time = 15x
@@ -110,9 +109,13 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         failed = null
         outFormat = null
         configBytes = null
-        prevHalf = null; prevEighth = null
-        pathX = 0f; pathY = 0f; smoothX = 0f; smoothY = 0f
-        lumaHistory.clear()
+        freeStabiliser()
+    }
+
+    private fun freeStabiliser() {
+        val h = stab
+        stab = 0L
+        if (h != 0L) runCatching { Native.lapseFree(h) }
     }
 
     /** True once the encoder failed while recording; the engine then stops and saves what was captured. */
@@ -126,8 +129,10 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
             // Keep an even rhythm (frame arrival delay must not add up), but resync after a long gap
             lastCaptureAt = if (lastCaptureAt == 0L || now - lastCaptureAt >= 2 * intervalMs) now else lastCaptureAt + intervalMs
             val c = codec ?: createEncoder(image) ?: return
-            val (ox, oy) = stabilise(image)
-            deflickerLut(currentMeanLuma)
+            val y = image.planes[0]
+            val packed = Native.lapseAnalyze(stab, y.buffer, y.rowStride, image.width, image.height)
+            val ox = (packed shr 32).toInt()
+            val oy = packed.toInt()
             encodeFrame(c, image, ox, oy)
             drain(c, endOfStream = false)
             decimateIfNeeded()
@@ -139,11 +144,14 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     }
 
     private fun createEncoder(image: ImageProxy): MediaCodec? {
+        if (!Native.loaded) error("OmniCam's image library is missing; please reinstall the app")
         rotation = image.imageInfo.rotationDegrees
         // 6 % on each side is kept in reserve so the crop window can move to cancel hand shake
-        margin = ((minOf(image.width, image.height) * 0.06f).toInt()) and 1.inv()
-        var w = (image.width - 2 * margin) and 15.inv()
-        var h = (image.height - 2 * margin) and 15.inv()
+        val (m, w0, h0) = Core.lapseEncoderSize(image.width, image.height)
+        margin = m
+        var w = w0
+        var h = h0
+        stab = Native.lapseNew(margin)
         val c = MediaCodec.createEncoderByType(MIME)
         // Some (older) encoders only take sizes aligned to 16: crop a few lines rather than fail
         val caps = runCatching { c.codecInfo.getCapabilitiesForType(MIME) }.getOrNull()
@@ -159,11 +167,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         }
         encW = w
         encH = h
-        val bitrate = when {
-            w * h >= 1920 * 1080 -> 24_000_000
-            w * h >= 1280 * 720 -> 14_000_000
-            else -> 8_000_000
-        }
+        val bitrate = Core.timelapseBitrate(w, h)
         fun format(iFrameInterval: Int) = MediaFormat.createVideoFormat(MIME, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -200,7 +204,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
 
     /**
      * Copies the window at (ox, oy) of a YUV_420_888 frame into the encoder's input image, whatever the
-     * plane layouts are, applying the deflicker curve to luma.
+     * plane layouts are, applying the deflicker curve to luma (in the Rust core).
      */
     private fun copyYuv(src: ImageProxy, dst: android.media.Image, ox: Int, oy: Int) {
         val w = minOf(src.width - ox, dst.width) and 1.inv()
@@ -208,138 +212,12 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         for (p in 0 until 3) {
             val sp = src.planes[p]
             val dp = dst.planes[p]
-            val pw = if (p == 0) w else w / 2
-            val ph = if (p == 0) h else h / 2
-            val sx = if (p == 0) ox else ox / 2
-            val sy = if (p == 0) oy else oy / 2
-            val sBuf = sp.buffer
-            val dBuf = dp.buffer
-            val sRow = sp.rowStride
-            val dRow = dp.rowStride
-            val sPix = sp.pixelStride
-            val dPix = dp.pixelStride
-            val row = ByteArray(pw)
-            for (y in 0 until ph) {
-                val sBase = (y + sy) * sRow + sx * sPix
-                if (sPix == 1) { sBuf.position(sBase); sBuf.get(row, 0, pw) }
-                else for (x in 0 until pw) row[x] = sBuf.get(sBase + x * sPix)
-                if (p == 0) for (x in 0 until pw) row[x] = lut[row[x].toInt() and 0xFF]
-                val dBase = y * dRow
-                if (dPix == 1) { dBuf.position(dBase); dBuf.put(row, 0, pw) }
-                else for (x in 0 until pw) dBuf.put(dBase + x * dPix, row[x])
-            }
+            Native.lapseCopyPlane(
+                stab, sp.buffer, sp.rowStride, sp.pixelStride, dp.buffer, dp.rowStride, dp.pixelStride,
+                if (p == 0) w else w / 2, if (p == 0) h else h / 2,
+                if (p == 0) ox else ox / 2, if (p == 0) oy else oy / 2, p == 0,
+            )
         }
-    }
-
-    // ───────────────────────── stabilisation ─────────────────────────
-
-    private var currentMeanLuma = 128f
-
-    /** Luma downscaled by [s] (box filter) from the Y plane. */
-    private fun lumaDown(img: ImageProxy, s: Int): IntArray {
-        val p = img.planes[0]
-        val buf = p.buffer
-        val row = p.rowStride
-        val dw = img.width / s
-        val dh = img.height / s
-        val out = IntArray(dw * dh)
-        val line = ByteArray(img.width)
-        val acc = IntArray(dw)
-        for (y in 0 until dh) {
-            java.util.Arrays.fill(acc, 0)
-            for (j in 0 until s) {
-                buf.position((y * s + j) * row); buf.get(line, 0, dw * s)
-                for (x in 0 until dw) {
-                    var sum = 0
-                    val b = x * s
-                    for (i in 0 until s) sum += line[b + i].toInt() and 0xFF
-                    acc[x] += sum
-                }
-            }
-            for (x in 0 until dw) out[y * dw + x] = acc[x] / (s * s)
-        }
-        return out
-    }
-
-    /** Best (dx, dy) so that cur(x + dx, y + dy) matches prev(x, y) inside the given region. */
-    private fun match(
-        prev: IntArray, cur: IntArray, w: Int, h: Int,
-        x0: Int, x1: Int, y0: Int, y1: Int, cx: Int, cy: Int, r: Int, step: Int,
-    ): IntArray {
-        var best = Long.MAX_VALUE
-        var bx = cx; var by = cy
-        for (dy in cy - r..cy + r) for (dx in cx - r..cx + r) {
-            if (x0 + dx < 0 || y0 + dy < 0 || x1 + dx > w || y1 + dy > h) continue
-            var sad = 0L
-            var y = y0
-            while (y < y1) {
-                val a = y * w; val b = (y + dy) * w + dx
-                var x = x0
-                while (x < x1) { sad += kotlin.math.abs(prev[a + x] - cur[b + x]); x += step }
-                y += step
-            }
-            if (sad < best) { best = sad; bx = dx; by = dy }
-        }
-        return intArrayOf(bx, by)
-    }
-
-    /**
-     * Estimates the global motion since the previous sampled frame (median of 3x3 tiles at 1/8 size,
-     * so moving people/cars/clouds in part of the picture do not fool it, then refined at 1/2 size),
-     * low-passes the accumulated path and returns the crop origin that cancels the shake.
-     */
-    private fun stabilise(img: ImageProxy): Pair<Int, Int> {
-        val half = lumaDown(img, 2)
-        val hw = img.width / 2; val hh = img.height / 2
-        val eighth = IntArray((hw / 4) * (hh / 4))
-        val ew = hw / 4; val eh = hh / 4
-        for (y in 0 until eh) for (x in 0 until ew) {
-            var s = 0
-            for (j in 0 until 4) { val r = (y * 4 + j) * hw + x * 4; for (i in 0 until 4) s += half[r + i] }
-            eighth[y * ew + x] = s / 16
-        }
-        currentMeanLuma = eighth.average().toFloat()
-        val pe = prevEighth; val ph = prevHalf
-        if (pe != null && ph != null) {
-            val dxs = IntArray(9); val dys = IntArray(9)
-            var k = 0
-            for (ty in 0 until 3) for (tx in 0 until 3) {
-                val x0 = tx * ew / 3 + ew / 12; val x1 = (tx + 1) * ew / 3 - ew / 12
-                val y0 = ty * eh / 3 + eh / 12; val y1 = (ty + 1) * eh / 3 - eh / 12
-                val d = match(pe, eighth, ew, eh, x0, x1, y0, y1, 0, 0, 8, 1)
-                dxs[k] = d[0]; dys[k] = d[1]; k++
-            }
-            dxs.sort(); dys.sort()
-            val f = match(ph, half, hw, hh, hw / 4, hw * 3 / 4, hh / 4, hh * 3 / 4, dxs[4] * 4, dys[4] * 4, 3, 2)
-            val dx = f[0] * 2f; val dy = f[1] * 2f
-            // Ignore implausible jumps (scene change, lens covered)
-            if (kotlin.math.abs(dx) < img.width / 4f && kotlin.math.abs(dy) < img.height / 4f) {
-                pathX += dx; pathY += dy
-            }
-        }
-        prevEighth = eighth; prevHalf = half
-        smoothX += 0.15f * (pathX - smoothX)
-        smoothY += 0.15f * (pathY - smoothY)
-        val cx = (pathX - smoothX).coerceIn(-margin.toFloat(), margin.toFloat())
-        val cy = (pathY - smoothY).coerceIn(-margin.toFloat(), margin.toFloat())
-        // Even offsets keep the 4:2:0 chroma aligned
-        val ox = ((margin + cx).toInt() and 1.inv()).coerceIn(0, 2 * margin)
-        val oy = ((margin + cy).toInt() and 1.inv()).coerceIn(0, 2 * margin)
-        return ox to oy
-    }
-
-    /**
-     * Deflicker: brightness is pulled towards a weighted moving average of the last frames, so
-     * auto-exposure steps do not flash, while slow changes (sunset) are kept.
-     */
-    private fun deflickerLut(mean: Float) {
-        lumaHistory.addLast(mean)
-        while (lumaHistory.size > 8) lumaHistory.removeFirst()
-        var num = 0f; var den = 0f
-        lumaHistory.forEachIndexed { i, v -> val wgt = (i + 1).toFloat(); num += v * wgt; den += wgt }
-        val target = num / den
-        val gain = if (mean > 4f) (target / mean).coerceIn(0.85f, 1.18f) else 1f
-        for (i in 0 until 256) lut[i] = (i * gain).toInt().coerceIn(0, 255).toByte()
     }
 
     private fun drain(c: MediaCodec, endOfStream: Boolean) {
@@ -428,6 +306,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
                 cache = null
                 cacheFile?.delete()
                 cacheFile = null
+                freeStabiliser()
             }
             main.post { onResult(uri, err) }
         }
@@ -495,6 +374,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
             codec = null
             runCatching { cache?.close() }
             cacheFile?.delete()
+            freeStabiliser()
         }
         executor.shutdown()
     }
