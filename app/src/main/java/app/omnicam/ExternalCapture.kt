@@ -4,6 +4,8 @@
 package app.omnicam
 
 import android.app.Activity
+import app.omnicam.core.Core
+import org.json.JSONObject
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -41,21 +43,30 @@ class ExternalRequest(val video: Boolean, val output: Uri?) {
          * GrapheneOS Camera's ForeignOutputUri (MIT).
          */
         fun outputAllowed(ctx: Context, uri: Uri): Boolean {
-            if (uri.scheme != ContentResolver.SCHEME_CONTENT) return false
-            val auth = uri.authority ?: return false
-            if (uri.userInfo != null || uri.port != -1) return false   // "0@media" also reaches MediaStore
-            val owner = runCatching { ctx.packageManager.resolveContentProvider(auth, 0)?.packageName }.getOrNull()
-            if (owner == ctx.packageName) return false
-            if (auth != MediaStore.AUTHORITY) return true
-            // The caller's own entry is often still pending (hidden): include pending and trashed rows
-            val args = android.os.Bundle().apply {
-                putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
-                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
-            }
-            return runCatching {
-                ctx.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME), args, null)
-                    ?.use { c -> c.moveToFirst() && c.getString(0) != ctx.packageName } ?: false
-            }.getOrDefault(false)
+            // Android gathers the facts; the decision is made in the Rust core (privacy.rs)
+            val auth = uri.authority
+            val provider = auth?.let { runCatching { ctx.packageManager.resolveContentProvider(it, 0)?.packageName }.getOrNull() }
+            val mediaOwner = if (auth == MediaStore.AUTHORITY && uri.userInfo == null && uri.port == -1) {
+                // The caller's own entry is often still pending (hidden): include pending and trashed rows
+                val args = android.os.Bundle().apply {
+                    putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                }
+                runCatching {
+                    ctx.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.OWNER_PACKAGE_NAME), args, null)
+                        // A row without an owner is not OmniCam's: "" (allowed); a failed query stays null (refused)
+                        ?.use { c -> if (c.moveToFirst()) (c.getString(0) ?: "") else null }
+                }.getOrNull()
+            } else null
+            val facts = JSONObject()
+                .put("scheme", uri.scheme ?: JSONObject.NULL)
+                .put("authority", auth ?: JSONObject.NULL)
+                .put("has_user_info", uri.userInfo != null)
+                .put("port", uri.port)
+                .put("provider_package", provider ?: JSONObject.NULL)
+                .put("media_owner", mediaOwner ?: JSONObject.NULL)
+                .put("own_package", ctx.packageName)
+            return Core.outputAllowed(facts)
         }
     }
 }
