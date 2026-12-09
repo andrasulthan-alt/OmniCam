@@ -7,7 +7,10 @@
 //!   plane copies, and the Night/HDR merge. Long-lived state (QR reader, stabiliser, merger) lives
 //!   behind an opaque handle that Kotlin frees.
 //!
-//! No call may bring the app down: panics are caught and turned into "nothing found" results.
+//! No call may bring the app down: panics are caught and turned into "nothing found" results
+//! (this needs `panic = "unwind"`, Cargo's default, which the release profile keeps), sizes and
+//! strides from Kotlin are checked against the buffers before anything is read or allocated, and
+//! no JNI function is called again once one has left a Java exception pending.
 
 use jni::objects::{JByteArray, JByteBuffer, JClass, JIntArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
@@ -19,32 +22,52 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
-/// Bytes of a direct ByteBuffer (camera planes and encoder inputs are direct).
-fn buffer<'a>(env: &JNIEnv, buf: &JByteBuffer) -> Option<&'a mut [u8]> {
+/// Address and capacity of a direct ByteBuffer (camera planes and encoder inputs are direct;
+/// a heap buffer gives None).
+fn direct(env: &JNIEnv, buf: &JByteBuffer) -> Option<(*mut u8, usize)> {
     if buf.is_null() {
         return None;
     }
     let ptr = env.get_direct_buffer_address(buf).ok()?;
     let len = env.get_direct_buffer_capacity(buf).ok()?;
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
-    // SAFETY: the buffer stays alive for the duration of the JNI call (Kotlin holds it).
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    Some((ptr, len))
 }
 
-/// Read-only view of a direct ByteBuffer, for camera planes (U and V may share memory).
-fn buffer_ref<'a>(env: &JNIEnv, buf: &JByteBuffer) -> Option<&'a [u8]> {
-    if buf.is_null() {
-        return None;
-    }
-    let ptr = env.get_direct_buffer_address(buf).ok()?;
-    let len = env.get_direct_buffer_capacity(buf).ok()?;
-    if ptr.is_null() || len == 0 {
-        return None;
-    }
-    // SAFETY: the buffer stays alive for the duration of the JNI call (Kotlin holds it); only read.
+/// Read-only view of a direct ByteBuffer, for camera planes (U and V may share memory, which is
+/// fine for shared views). Borrowed from the local reference, so it cannot outlive the call.
+fn buffer_ref<'a>(env: &JNIEnv, buf: &'a JByteBuffer) -> Option<&'a [u8]> {
+    let (ptr, len) = direct(env, buf)?;
+    // SAFETY: the buffer's memory stays alive while Kotlin holds the ByteBuffer, i.e. for this
+    // call; it is only read here.
     Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// A source and a destination ByteBuffer for a copy, or None when either is unusable or their
+/// memory overlaps (a mutable view next to a shared one of the same bytes is not allowed). The
+/// lifetime only ties the views to the call's local references; the bytes belong to Java.
+#[allow(clippy::mut_from_ref)]
+fn src_dst<'a>(
+    env: &JNIEnv,
+    src: &'a JByteBuffer,
+    dst: &'a JByteBuffer,
+) -> Option<(&'a [u8], &'a mut [u8])> {
+    let (sp, sl) = direct(env, src)?;
+    let (dp, dl) = direct(env, dst)?;
+    let (s0, d0) = (sp as usize, dp as usize);
+    if s0 < d0.saturating_add(dl) && d0 < s0.saturating_add(sl) {
+        return None;
+    }
+    // SAFETY: both stay alive for this call (Kotlin holds them) and do not overlap; Kotlin does not
+    // touch the encoder's input buffer while this call writes it.
+    Some(unsafe {
+        (
+            std::slice::from_raw_parts(sp, sl),
+            std::slice::from_raw_parts_mut(dp, dl),
+        )
+    })
 }
 
 fn jstr(env: &mut JNIEnv, s: &JString) -> String {
@@ -76,6 +99,9 @@ pub extern "system" fn Java_app_omnicam_core_Native_call<'l>(
 ) -> jstring {
     let op = jstr(&mut env, &op);
     let args = jstr(&mut env, &args);
+    if env.exception_check().unwrap_or(true) {
+        return std::ptr::null_mut(); // e.g. out of memory reading the strings: Kotlin sees it
+    }
     let out = guard(r#"{"error":"panic"}"#.to_string(), || ops::call(&op, &args));
     new_jstring(&mut env, &out)
 }
@@ -109,32 +135,49 @@ pub extern "system" fn Java_app_omnicam_core_Native_scope<'l>(
         row_stride: row_stride.max(1) as usize,
         pixel_stride: pixel_stride.max(1) as usize,
     };
-    let mut h = vec![0i32; scope::BINS];
-    let want = !overlay.is_null();
-    let (ow, oh) = scope::overlay_size(luma.width, luma.height, rotation);
-    let mut px = if want {
-        vec![0u32; ow * oh]
+    // Array sizes first, so no write below can raise an exception
+    let hist_len = if hist.is_null() {
+        0
     } else {
-        Vec::new()
+        env.get_array_length(&hist).unwrap_or(0).max(0) as usize
     };
-    let any = guard(false, || {
-        scope::analyze(
+    let overlay_len = if overlay.is_null() {
+        None
+    } else {
+        Some(env.get_array_length(&overlay).unwrap_or(0).max(0) as usize)
+    };
+    let result = guard(None, || {
+        let mut h = vec![0i32; scope::BINS];
+        // Never larger than the plane's overlay nor than Kotlin's array
+        let mut px = overlay_len.map(|len| {
+            let f = luma.fitted();
+            let (ow, oh) = scope::overlay_size(f.width, f.height, rotation);
+            vec![0u32; len.min(ow.saturating_mul(oh))]
+        });
+        let any = scope::analyze(
             &luma,
             rotation,
             flags & 1 != 0,
             flags & 2 != 0,
             flags & 4 != 0,
             &mut h,
-            if want { Some(&mut px) } else { None },
-        )
+            px.as_deref_mut(),
+        );
+        Some((h, px, any))
     });
-    let _ = env.set_int_array_region(&hist, 0, &h);
-    if want {
-        let len = env.get_array_length(&overlay).unwrap_or(0) as usize;
-        let n = len.min(px.len());
-        // SAFETY: u32 and i32 have the same size and alignment
-        let as_i32 = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const i32, n) };
-        let _ = env.set_int_array_region(&overlay, 0, as_i32);
+    let Some((h, px, any)) = result else {
+        return JNI_FALSE;
+    };
+    let n = hist_len.min(h.len());
+    if n > 0 && env.set_int_array_region(&hist, 0, &h[..n]).is_err() {
+        return JNI_FALSE; // an exception is pending: no more JNI calls
+    }
+    if let Some(px) = px.filter(|p| !p.is_empty()) {
+        // SAFETY: u32 and i32 have the same size and alignment; ARGB goes over as its bit pattern
+        let as_i32 = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const i32, px.len()) };
+        if env.set_int_array_region(&overlay, 0, as_i32).is_err() {
+            return JNI_FALSE;
+        }
     }
     b(any)
 }
@@ -183,7 +226,8 @@ pub extern "system" fn Java_app_omnicam_core_Native_qrFree<'l>(
 ) {
     if handle != 0 {
         // SAFETY: created by qrNew and freed once by Kotlin
-        drop(unsafe { Box::from_raw(handle as *mut (qr::Scanner, Vec<u8>)) });
+        let owned = unsafe { Box::from_raw(handle as *mut (qr::Scanner, Vec<u8>)) };
+        guard((), move || drop(owned));
     }
 }
 
@@ -206,11 +250,13 @@ pub extern "system" fn Java_app_omnicam_core_Native_qrScan<'l>(
     let Some(data) = buffer_ref(&env, &y) else {
         return std::ptr::null_mut();
     };
-    // SAFETY: handle from qrNew, used from one analysis thread
+    // SAFETY: handle from qrNew, not yet freed, used from one analysis thread
     let (scanner, packed) = unsafe { &mut *(handle as *mut (qr::Scanner, Vec<u8>)) };
     let (w, h) = (width.max(0) as usize, height.max(0) as usize);
     let found = guard(None, || {
-        qr::pack_luma(data, w, h, row_stride.max(1) as usize, packed);
+        if !qr::pack_luma(data, w, h, row_stride.max(1) as usize, packed) {
+            return None;
+        }
         scanner.scan(packed, w, h, sideways != JNI_FALSE)
     });
     match found {
@@ -240,7 +286,8 @@ pub extern "system" fn Java_app_omnicam_core_Native_lapseFree<'l>(
 ) {
     if handle != 0 {
         // SAFETY: created by lapseNew and freed once by Kotlin
-        drop(unsafe { Box::from_raw(handle as *mut lapse::Stabiliser) });
+        let owned = unsafe { Box::from_raw(handle as *mut lapse::Stabiliser) };
+        guard((), move || drop(owned));
     }
 }
 
@@ -261,7 +308,7 @@ pub extern "system" fn Java_app_omnicam_core_Native_lapseAnalyze<'l>(
     let Some(data) = buffer_ref(&env, &y) else {
         return 0;
     };
-    // SAFETY: handle from lapseNew, used from the time-lapse executor only
+    // SAFETY: handle from lapseNew, not yet freed, used from the time-lapse executor only
     let st = unsafe { &mut *(handle as *mut lapse::Stabiliser) };
     let (ox, oy) = guard((0, 0), || {
         st.analyze(
@@ -293,11 +340,11 @@ pub extern "system" fn Java_app_omnicam_core_Native_lapseCopyPlane<'l>(
     sy: jint,
     use_lut: jboolean,
 ) {
-    let (Some(s), Some(d)) = (buffer_ref(&env, &src), buffer(&env, &dst)) else {
+    let Some((s, d)) = src_dst(&env, &src, &dst) else {
         return;
     };
     let lut = if handle != 0 && use_lut != JNI_FALSE {
-        // SAFETY: handle from lapseNew
+        // SAFETY: handle from lapseNew, not yet freed, used from the time-lapse executor only
         Some(unsafe { &(*(handle as *const lapse::Stabiliser)).lut })
     } else {
         None
@@ -345,7 +392,8 @@ pub extern "system" fn Java_app_omnicam_core_Native_mergeFree<'l>(
 ) {
     if handle != 0 {
         // SAFETY: created by mergeNew and freed once by Kotlin
-        drop(unsafe { Box::from_raw(handle as *mut merge::Merger) });
+        let owned = unsafe { Box::from_raw(handle as *mut merge::Merger) };
+        guard((), move || drop(owned));
     }
 }
 
@@ -372,7 +420,7 @@ pub extern "system" fn Java_app_omnicam_core_Native_mergeAdd<'l>(
     ) else {
         return JNI_FALSE;
     };
-    // SAFETY: handle from mergeNew, used from one thread
+    // SAFETY: handle from mergeNew, not yet freed, used from one thread
     let m = unsafe { &mut *(handle as *mut merge::Merger) };
     let frame = merge::Yuv {
         y,
@@ -394,7 +442,7 @@ pub extern "system" fn Java_app_omnicam_core_Native_mergeFrames<'l>(
     if handle == 0 {
         return 0;
     }
-    // SAFETY: handle from mergeNew
+    // SAFETY: handle from mergeNew, not yet freed
     unsafe { &*(handle as *const merge::Merger) }.frames() as jint
 }
 
@@ -411,17 +459,21 @@ pub extern "system" fn Java_app_omnicam_core_Native_mergeFinish<'l>(
     if handle == 0 || out.is_null() {
         return JNI_FALSE;
     }
-    // SAFETY: handle from mergeNew
+    // SAFETY: handle from mergeNew, not yet freed, used from one thread
     let m = unsafe { &*(handle as *const merge::Merger) };
     let look = merge::Look {
         ev_shift,
         night: night != JNI_FALSE,
     };
-    let Some(nv21) = guard(None, || Some(m.finish(look))) else {
+    // Empty when no frame was merged or memory ran out: no picture rather than a grey one
+    let nv21 = guard(Vec::new(), || m.finish(look));
+    if nv21.is_empty() {
+        return JNI_FALSE;
+    }
+    let Ok(len) = env.get_array_length(&out) else {
         return JNI_FALSE;
     };
-    let len = env.get_array_length(&out).unwrap_or(0) as usize;
-    if len < nv21.len() {
+    if (len.max(0) as usize) < nv21.len() {
         return JNI_FALSE;
     }
     // SAFETY: u8 and i8 have the same layout
