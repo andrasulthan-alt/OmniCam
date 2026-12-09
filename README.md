@@ -3,8 +3,9 @@
 A privacy-first, open-source camera app for Android, built to get the most out of older phones' cameras:
 it uses every capability the camera reports (manual controls, RAW, high-speed video, variable aperture, OIS) and relies on
 the phone's own image processing for clean, natural results. OmniCam combines ideas from Open Camera, GrapheneOS Camera,
-FreeDcam, Fossify Camera, MA Camera, Libre Camera and CameraX Info into one app. The code is written from scratch in
-Kotlin with Jetpack Compose, CameraX and Camera2 interop.
+FreeDcam, Fossify Camera, MA Camera, Libre Camera and CameraX Info into one app. The code is written from scratch:
+the camera's decisions and all image processing live in a Rust core ([`rust/`](rust)), and a thin Kotlin layer
+(Jetpack Compose, CameraX, Camera2) talks to Android's camera and draws the screens.
 
 <p align="center">
   <img src="docs/screenshots/1-photo.png" width="19%" alt="PHOTO mode">
@@ -14,6 +15,10 @@ Kotlin with Jetpack Compose, CameraX and Camera2 interop.
   <img src="docs/screenshots/5-settings.png" width="19%" alt="Settings">
 </p>
 <p align="center"><sub>PHOTO · PRO · VIDEO · SLO-MO · Settings (interface previews rendered from the app's UI; the scenes are illustrations)</sub></p>
+
+> **New in 0.6.0:** NIGHT mode. It takes a burst of frames, lines them up and averages them (the idea behind
+> Google's HDR+ and Night Sight), then lifts the shadows and keeps bright lights from burning out. Under the hood,
+> OmniCam's logic and pixel work moved to Rust.
 
 > **Status: test build.** OmniCam is used day to day on a few phones but is still young.
 > Slow motion, RAW and manual controls depend a lot on the phone and its firmware. If something breaks, open an
@@ -32,7 +37,8 @@ package `app.omnicam.dev`): uninstall that one once. Your photos and videos stay
 | Feature | Inspired by |
 |---|---|
 | Photo, video and QR modes | GrapheneOS Camera |
-| QR/barcode scanner (ZXing, no Play Services; never opens links automatically). Reads white-on-black codes, product barcodes held either way, and refocuses every 2 s for close-up codes | GrapheneOS Camera, Aperture |
+| NIGHT mode: 5–10 frames are aligned (globally, then per 64×64 tile) and averaged; parts that moved between frames come from one frame only, so people and cars don't leave ghosts. Dark scenes are brightened to a night-photo look; bright, contrasty scenes are shot one stop darker and the shadows lifted afterwards, so skies and lamps keep their detail. Takes about 2 s, hold the phone still | Google HDR+ / Night Sight |
+| QR/barcode scanner (rxing, a Rust port of ZXing; no Play Services; never opens links automatically). Reads white-on-black codes, product barcodes held either way, and refocuses every 2 s for close-up codes | GrapheneOS Camera, Aperture |
 | Strips device identifiers from JPEG EXIF. Location is off by default; when you turn it on, photos get a live position (never one older than 15 minutes), and it is never passed to other apps that ask OmniCam for a photo | GrapheneOS Camera, Aperture |
 | Manual ISO, shutter speed, focus, white balance presets, EV compensation | Open Camera, FreeDcam, Native Camera |
 | Tap to focus like the iPhone camera: a focus box with a sun appears, slide a finger up or down to change brightness; the spot holds until you turn the phone to a new scene (front and back cameras) | iOS Camera |
@@ -103,7 +109,7 @@ and digits (about 50 KB). OmniCam is not affiliated with Nothing Technology.
 - Opening from the lock screen (double-press power), as GrapheneOS Camera does
 - Choosing a save folder (SAF / SD card); honoring duration/size limits for `VIDEO_CAPTURE`
 - Direct access to physical cameras not exposed through CameraX
-- Night mode and HDR from a multi-frame burst (GCam-style merge), only once it beats the phone's own processing
+- NIGHT mode on RAW frames (merging before the phone's own processing), and a longer handheld burst for very dark scenes
 - Screen light auto-brightness matched to ambient darkness, instead of a fixed on/off toggle
 - RGB histogram / waveform, translations, automated tests
 - A stable 1.0 release
@@ -133,17 +139,38 @@ answers a photo request from another app, and then runs a few thousand random ta
 crashes or stops responding; screenshots and the log are attached to the run. The emulator's camera is simulated,
 so picture quality and slow motion still need a real phone.
 
-**Android Studio:** open the project, let Gradle sync, then *Build → Build APK(s)*. Output: `app/build/outputs/apk/debug/`.
+**Rust core:** the APK needs `libomnicam.so`, built from [`rust/`](rust) with
+[cargo-ndk](https://github.com/bbqsrc/cargo-ndk) and the Android NDK (the CI does this on every push):
+```
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo install cargo-ndk
+cd rust && cargo test --release
+cargo ndk -t arm64-v8a -t armeabi-v7a -P 30 -o ../app/src/main/jniLibs build --release -p omnicam-android
+```
+Gradle stops with a short message if the library is missing.
+
+**Android Studio:** build the Rust core first, then open the project, let Gradle sync and use *Build → Build APK(s)*.
+Output: `app/build/outputs/apk/debug/`.
 `gradle-wrapper.jar` is not included; Android Studio generates it, or run `gradle wrapper`.
 
 ## Project structure
 ```
+rust/core/src/                # the camera's logic and image processing, testable on any computer
+  merge.rs                    # NIGHT: align, merge and tone a burst of frames
+  lapse.rs                    # time-lapse stabilisation, deflicker, frame copies
+  qr.rs                       # QR / barcode reading (rxing)
+  scope.rs                    # histogram, zebra, focus peaking
+  video.rs                    # bitrates, slow-motion settings, fallbacks when the camera refuses
+  orient.rs, manual.rs, format.rs, privacy.rs, ops.rs
+rust/android/src/lib.rs       # JNI bridge (libomnicam.so)
 app/src/main/java/app/omnicam/
+  core/Native.kt, core/Core.kt # Kotlin side of the bridge
   MainActivity.kt, CameraViewModel.kt
   Permissions.kt              # permission requests, settings page when denied for good
   ExternalCapture.kt          # IMAGE_CAPTURE / VIDEO_CAPTURE for other apps
   camera/CameraEngine.kt      # CameraX binding, photo/video, manual controls
-  camera/Analyzers.kt         # histogram / zebra / peaking and QR scanner
+  camera/Analyzers.kt         # hands camera frames to the scope and QR code in Rust
+  camera/NightCapture.kt      # collects the NIGHT burst, writes the JPEG
   camera/HighSpeedRecorder.kt # Camera2 constrained high-speed slow-motion recorder
   camera/TimelapseRecorder.kt # automatic time-lapse: frame sampling, all-intra encoding, uniform thinning
   camera/CameraInspector.kt   # camera info screen

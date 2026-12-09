@@ -10,7 +10,7 @@ even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE
 file for details.
 
 Adapted code:
-- ExternalCapture.kt, `outputAllowed()`: the checks for a caller's output URI follow GrapheneOS Camera's
+- rust/core/src/privacy.rs, `output_allowed()`: the checks for a caller's output URI follow GrapheneOS Camera's
   ForeignOutputUri (https://github.com/GrapheneOS/Camera, Copyright © 2021-2025 GrapheneOS, MIT License).
 - HighSpeedRecorder.kt: the slow-motion session flow and recorder settings follow Google's Camera2 slow-motion
   sample (https://github.com/android/camera-samples, Copyright The Android Open Source Project, Apache-2.0).
@@ -21,7 +21,10 @@ behind MotionCam and Native Camera. If code from another project is ever copied 
 and make sure its license is compatible with GPLv3 (note: FreeDcam is GPLv2-only and cannot be
 copied into a GPLv3 project).
 
-Dependencies: AndroidX / CameraX / Jetpack Compose (Apache-2.0), ZXing (Apache-2.0), Kotlin (Apache-2.0).
+Dependencies: AndroidX / CameraX / Jetpack Compose (Apache-2.0), Kotlin (Apache-2.0).
+Rust core: rxing, a Rust port of ZXing (Apache-2.0); serde and serde_json (MIT or Apache-2.0); jni (MIT or
+Apache-2.0); plus their own dependencies under permissive licenses (MIT, Apache-2.0, Unlicense, BSL-1.0,
+Unicode-3.0, and CC0-1.0 for rxing's text-encoding tables), all compatible with GPL-3.0 (see rust/Cargo.lock).
 
 Font: Doto by Óliver Lalan (https://github.com/oliverlalan/Doto), SIL Open Font License 1.1.
 Bundled as app/src/main/res/font/doto.ttf (a static, subset instance). Full license: licenses/Doto-OFL.txt.
