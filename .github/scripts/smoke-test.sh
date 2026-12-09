@@ -18,6 +18,9 @@ crashed() {
 }
 
 check() {
+  if adb logcat -d | grep -qE "UnsatisfiedLinkError|No implementation found for .*app\.omnicam\.core\.Native"; then
+    log "Rust core failed to load (UnsatisfiedLinkError)"; FAIL=1
+  fi
   if crashed; then
     log "CRASH after: $1"
     cat "$OUT/crash.txt" "$OUT/fatal.txt" 2>/dev/null | head -80
@@ -62,7 +65,11 @@ sleep 8
 shot 00-start
 check "start"
 
-for m in PHOTO PRO VIDEO TIME-LAPSE QR PHOTO; do
+# The NIGHT tab only exists when the Rust core (libomnicam.so) loaded
+if ! tap NIGHT; then log "Rust core not loaded: no NIGHT mode"; FAIL=1; fi
+sleep 3
+
+for m in PHOTO NIGHT PRO VIDEO TIME-LAPSE QR PHOTO; do
   log "mode $m"
   tap "$m" && sleep 4
   shot "mode-$m"
@@ -71,6 +78,13 @@ for m in PHOTO PRO VIDEO TIME-LAPSE QR PHOTO; do
     PHOTO|PRO)
       tap "Take photo" && sleep 4; check "photo in $m"
       adb shell input keyevent KEYCODE_VOLUME_DOWN; sleep 3; check "volume key photo in $m" ;;
+    NIGHT)
+      tap "Take photo" && sleep 2; shot night-busy; sleep 10; check "night photo"
+      if adb shell content query --uri content://media/external/images/media --projection _display_name 2>/dev/null | grep -q "_NIGHT.jpg"; then
+        log "night photo saved"
+      else
+        log "no night photo saved"; FAIL=1
+      fi ;;
     VIDEO|TIME-LAPSE)
       tap "Start recording" && sleep 5; shot "rec-$m"
       tap "Stop recording" && sleep 4; check "recording in $m" ;;
