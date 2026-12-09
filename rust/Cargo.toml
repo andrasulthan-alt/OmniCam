@@ -8,7 +8,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.omnicam-core]
+opt-level = 3
