@@ -7,3 +7,5 @@
 .DS_Store
 keystore.properties
 *.jks
+/app/src/main/jniLibs/
+/rust/target/
