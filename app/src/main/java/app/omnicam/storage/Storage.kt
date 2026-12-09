@@ -17,6 +17,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
+import app.omnicam.core.Core
 import app.omnicam.model.GridType
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.text.SimpleDateFormat
@@ -195,6 +196,7 @@ object MediaOutput {
         suffix: String,
         rotationDegrees: Int,
         location: Location?,
+        mirror: Boolean = false,
     ): Uri? {
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
@@ -208,11 +210,18 @@ object MediaOutput {
             cr.openOutputStream(uri)?.use { it.write(bytes) } ?: error("cannot open output")
             cr.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
-                val orientation = when (((rotationDegrees % 360) + 360) % 360) {
+                // Rotate, then mirror the upright picture (front camera "mirror selfies")
+                val deg = ((rotationDegrees % 360) + 360) % 360
+                val orientation = if (!mirror) when (deg) {
                     90 -> ExifInterface.ORIENTATION_ROTATE_90
                     180 -> ExifInterface.ORIENTATION_ROTATE_180
                     270 -> ExifInterface.ORIENTATION_ROTATE_270
                     else -> ExifInterface.ORIENTATION_NORMAL
+                } else when (deg) {
+                    90 -> ExifInterface.ORIENTATION_TRANSPOSE
+                    180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
+                    270 -> ExifInterface.ORIENTATION_TRANSVERSE
+                    else -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
                 }
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
                 val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
@@ -236,19 +245,8 @@ object MediaOutput {
      * Tidak dijalankan untuk Ultra HDR (menulis ulang EXIF berisiko merusak gain map/MPF).
      */
     fun scrub(ctx: Context, uri: Uri, keepGps: Boolean = false) {
-        val gps = if (keepGps) emptyList() else listOf(
-            ExifInterface.TAG_GPS_LATITUDE, ExifInterface.TAG_GPS_LATITUDE_REF,
-            ExifInterface.TAG_GPS_LONGITUDE, ExifInterface.TAG_GPS_LONGITUDE_REF,
-            ExifInterface.TAG_GPS_ALTITUDE, ExifInterface.TAG_GPS_ALTITUDE_REF,
-            ExifInterface.TAG_GPS_TIMESTAMP, ExifInterface.TAG_GPS_DATESTAMP,
-            ExifInterface.TAG_GPS_PROCESSING_METHOD,
-        )
-        val tags = gps + listOf(
-            ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_SOFTWARE,
-            ExifInterface.TAG_LENS_MAKE, ExifInterface.TAG_LENS_MODEL,
-            ExifInterface.TAG_BODY_SERIAL_NUMBER, ExifInterface.TAG_LENS_SERIAL_NUMBER,
-            ExifInterface.TAG_CAMERA_OWNER_NAME,
-        )
+        // The list of tags (EXIF names such as "GPSLatitude", "Model") comes from the Rust core
+        val tags = Core.scrubTags(keepGps)
         runCatching {
             ctx.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
