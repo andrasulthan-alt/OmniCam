@@ -30,7 +30,19 @@ object Core {
     private fun bool(op: String, args: JSONObject, fallback: Boolean): Boolean =
         raw(op, args)?.toBooleanStrictOrNull() ?: fallback
 
-    private fun obj(vararg kv: Pair<String, Any?>) = JSONObject().apply { kv.forEach { (k, v) -> put(k, v ?: JSONObject.NULL) } }
+    // JSONObject.put throws on NaN/Infinity (e.g. an uncalibrated sensor value): send null instead, the
+    // Rust op then refuses the input and the caller's Kotlin fallback answers.
+    private fun obj(vararg kv: Pair<String, Any?>) = JSONObject().apply {
+        kv.forEach { (k, v) ->
+            val safe = when (v) {
+                null -> JSONObject.NULL
+                is Double -> if (v.isFinite()) v else JSONObject.NULL
+                is Float -> if (v.isFinite()) v.toDouble() else JSONObject.NULL
+                else -> v
+            }
+            put(k, safe)
+        }
+    }
 
     // ── text ──
     fun qualityLabel(q: String) = str("format.quality", obj("quality" to q), q)
