@@ -59,7 +59,9 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     @Volatile var keptFrames = 0
         private set
 
-    private var intervalMs = START_INTERVAL_MS
+    // Schedule (rust/core/src/lapse.rs: start values, due, decimate)
+    private val plan = Core.lapseStart()
+    private var intervalMs = plan.intervalMs
     private var lastCaptureAt = 0L
     private var codec: MediaCodec? = null
     private var outFormat: MediaFormat? = null
@@ -68,7 +70,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     private var cacheFile: File? = null
     private var kept = ArrayList<Sample>()
     private var allKeyFrames = true
-    private var frameLimit = MAX_FRAMES
+    private var frameLimit = plan.limit
     private var frameIndex = 0L
     @Volatile private var failed: String? = null
     private var configBytes: ByteArray? = null   // SPS/PPS, for encoders that never report an output format
@@ -80,9 +82,6 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     private var stab = 0L
 
     companion object {
-        const val START_INTERVAL_MS = 500L       // 2 frames per second of real time = 15x
-        const val OUTPUT_FPS = 30
-        const val MAX_FRAMES = 40 * OUTPUT_FPS   // 40 s; halving brings it back to 20 s
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
     }
 
@@ -98,13 +97,13 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     }
 
     private fun resetState() {
-        intervalMs = START_INTERVAL_MS
-        speed = (START_INTERVAL_MS * OUTPUT_FPS / 1000).toInt()
+        intervalMs = plan.intervalMs
+        speed = plan.speed
         lastCaptureAt = 0L
         kept = ArrayList()
         keptFrames = 0
         allKeyFrames = true
-        frameLimit = MAX_FRAMES
+        frameLimit = plan.limit
         frameIndex = 0
         failed = null
         outFormat = null
@@ -125,9 +124,10 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         try {
             if (!isRecording || failed != null || cache == null) return
             val now = SystemClock.elapsedRealtime()
-            if (lastCaptureAt != 0L && now - lastCaptureAt < intervalMs) return
-            // Keep an even rhythm (frame arrival delay must not add up), but resync after a long gap
-            lastCaptureAt = if (lastCaptureAt == 0L || now - lastCaptureAt >= 2 * intervalMs) now else lastCaptureAt + intervalMs
+            // Even rhythm (late frames must not add up), resynced after a long gap: decided in Rust
+            val (keep, last) = Core.lapseDue(now, lastCaptureAt, intervalMs)
+            if (!keep) return
+            lastCaptureAt = last
             val c = codec ?: createEncoder(image) ?: return
             val y = image.planes[0]
             val packed = Native.lapseAnalyze(stab, y.buffer, y.rowStride, image.width, image.height)
@@ -171,7 +171,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         fun format(iFrameInterval: Int) = MediaFormat.createVideoFormat(MIME, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS)
+            setInteger(MediaFormat.KEY_FRAME_RATE, plan.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameInterval)   // 0 = every frame is a key frame
         }
         try {
@@ -197,7 +197,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         if (idx < 0) return   // encoder busy: skip this sample
         val dst = c.getInputImage(idx) ?: error("encoder has no image input")
         copyYuv(image, dst, ox, oy)
-        val pts = frameIndex * 1_000_000L / OUTPUT_FPS
+        val pts = frameIndex * 1_000_000L / plan.fps
         frameIndex++
         c.queueInputBuffer(idx, 0, dst.width * dst.height * 3 / 2, pts, 0)
     }
@@ -263,16 +263,16 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
     /** Keeps the clip between ~20 and 40 s: drop every other frame and double the interval. */
     private fun decimateIfNeeded() {
         if (kept.size < frameLimit) return
-        if (allKeyFrames) {
+        // Rust decides: drop every other frame (all key frames) or, if this encoder made delta frames
+        // that cannot be dropped, allow another 40 s; either way the interval doubles
+        val d = Core.lapseDecimate(kept.size, frameLimit, allKeyFrames, intervalMs)
+        if (d.dropOdd) {
             kept = ArrayList(kept.filterIndexed { i, _ -> i % 2 == 0 })
             keptFrames = kept.size
-        } else {
-            // This encoder does not make every frame a key frame, so frames cannot be dropped:
-            // allow another 40 s before doubling again (otherwise the interval would explode)
-            frameLimit += MAX_FRAMES
         }
-        intervalMs *= 2
-        speed = (intervalMs * OUTPUT_FPS / 1000).toInt()
+        frameLimit = d.limit
+        intervalMs = d.intervalMs
+        speed = d.speed
     }
 
     /** Finishes the clip. [onResult] runs on the main thread with the saved video, or null. */
@@ -286,7 +286,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
                 // After an encoder failure the codec is unusable; the frames encoded so far are still saved
                 if (err == null) codec?.let { c ->
                     val idx = c.dequeueInputBuffer(500_000)
-                    if (idx >= 0) c.queueInputBuffer(idx, 0, 0, frameIndex * 1_000_000L / OUTPUT_FPS, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    if (idx >= 0) c.queueInputBuffer(idx, 0, 0, frameIndex * 1_000_000L / plan.fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     drain(c, endOfStream = true)
                 }
             } catch (e: Exception) {
@@ -354,7 +354,7 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
                 val bytes = ByteArray(s.size)
                 f.seek(s.offset); f.readFully(bytes)
                 buf.clear(); buf.put(bytes); buf.flip()
-                info.set(0, s.size, i * 1_000_000L / OUTPUT_FPS, if (s.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                info.set(0, s.size, i * 1_000_000L / plan.fps, if (s.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                 m.writeSampleData(track, buf, info)
             }
             m.stop()

@@ -117,12 +117,12 @@ class HighSpeedRecorder(private val ctx: Context) {
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: return null
             if (!caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO)) return null
             val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+            // Rust picks the usable modes: fixed rates of 120 fps and up, largest size first (device.rs)
+            val modes = Core.highSpeed(map.highSpeedVideoSizes.map { s ->
+                Triple(s.width, s.height, map.getHighSpeedVideoFpsRangesFor(s).map { intArrayOf(it.lower, it.upper) })
+            })
             val rates = LinkedHashMap<Size, List<Int>>()
-            map.highSpeedVideoSizes.sortedByDescending { it.width.toLong() * it.height }.forEach { s ->
-                val r = map.getHighSpeedVideoFpsRangesFor(s)
-                    .filter { it.lower == it.upper && it.upper >= 120 }.map { it.upper }.distinct().sorted()
-                if (r.isNotEmpty()) rates[s] = r
-            }
+            modes.forEach { (w, h, fps) -> rates[Size(w, h)] = fps }
             if (rates.isEmpty()) null else HighSpeedCaps(cameraId, rates.keys.toList(), rates)
         }.getOrNull()
     }
@@ -353,12 +353,7 @@ class HighSpeedRecorder(private val ctx: Context) {
 
     private fun realTimeProfileBitrate(s: Size): Int? {
         val id = cameraId ?: return null
-        val q = when {
-            s.height >= 2160 -> CamcorderProfile.QUALITY_HIGH_SPEED_2160P
-            s.height >= 1080 -> CamcorderProfile.QUALITY_HIGH_SPEED_1080P
-            s.height >= 720 -> CamcorderProfile.QUALITY_HIGH_SPEED_720P
-            else -> CamcorderProfile.QUALITY_HIGH_SPEED_480P
-        }
+        val q = Core.highSpeedProfile(s.height)   // CamcorderProfile.QUALITY_HIGH_SPEED_*
         return runCatching {
             if (Build.VERSION.SDK_INT >= 31) {
                 CamcorderProfile.getAll(id, q)?.videoProfiles?.firstOrNull()?.bitrate

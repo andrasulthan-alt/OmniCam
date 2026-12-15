@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam.camera
 
@@ -58,6 +58,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import app.omnicam.core.Core
+import app.omnicam.core.Native
 import app.omnicam.model.CamUi
 import app.omnicam.model.FocusRing
 import app.omnicam.model.LensOption
@@ -93,30 +94,21 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
-import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 
 /** Largest default photo size, matching stock apps' binned 12 MP output (16:9 / 4:3 / 12.5 MP variants fit). */
 private const val STOCK_PHOTO_MAX_PIXELS = 16_800_000L
-
-/** Tap-to-focus: longest hold, and how far the phone must turn (radians, ~17°) to count as a new scene. */
-private const val TAP_HOLD_MAX_S = 60L
-private const val SCENE_TURN_RAD = 0.3
-private const val GYRO_NOISE_RAD_S = 0.05
 
 /** Slow motion: gap after CameraX releases the camera, and the delay before an automatic retry. */
 private const val HS_OPEN_GAP_MS = 600L
 private const val HS_RETRY_DELAY_MS = 900L
 
 /**
- * Satu-satunya pemilik sesi kamera.
+ * The only owner of the camera session.
  *
- * Arsitektur: CameraX (stabil, kompatibel banyak perangkat) + Camera2Interop untuk kontrol
- * manual (ISO/rana/fokus/WB). Binding dibuat per-mode seperti GrapheneOS Camera:
- *  FOTO/PRO : Preview + ImageCapture (+ ImageAnalysis di PRO)
+ * Architecture: CameraX (stable, works on many phones) + Camera2Interop for the manual controls
+ * (ISO/shutter/focus/WB). Use cases are bound per mode, as in GrapheneOS Camera:
+ *  PHOTO/PRO: Preview + ImageCapture (+ ImageAnalysis in PRO)
  *  VIDEO    : Preview + VideoCapture
  *  QR       : Preview + ImageAnalysis
  *  NIGHT    : Preview + ImageAnalysis (full-size frames for the multi-frame merge)
@@ -235,7 +227,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         }
     }
 
-    /** Membaca ISO/rana/fokus otomatis dari setiap ±250ms untuk HUD dan nilai awal mode manual. */
+    /** Reads the automatic ISO/shutter/focus about every 250 ms for the HUD and as PRO starting values. */
     private val captureCb = object : CameraCaptureSession.CaptureCallback() {
         private var last = 0L
         override fun onCaptureCompleted(
@@ -324,18 +316,18 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         val pm = app.getSystemService(android.os.PowerManager::class.java) ?: return
         var last = -1   // the first call only reports the current status: warn only when it rises
         val l = android.os.PowerManager.OnThermalStatusChangedListener { status ->
-            val rose = last >= 0 && status > last
+            val previous = last
             last = status
-            if (released || !rose) return@OnThermalStatusChangedListener
-            if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
-                val wasRecording = recording != null || lapse.isRecording || hs.isRecording
+            if (released) return@OnThermalStatusChangedListener
+            val isRecording = recording != null || lapse.isRecording || hs.isRecording
+            // Rust decides (device.rs): only a rise counts, severe stops and saves, moderate warns
+            val (stop, message) = Core.thermal(previous, status, isRecording)
+            if (stop) {
                 recording?.stop()
                 if (lapse.isRecording) stopTimelapse()
                 if (hs.isRecording && !ui.value.busy) toggleHighSpeedRecording()
-                if (wasRecording) toast("The phone is too hot. Recording stopped and saved.")
-            } else if (status == android.os.PowerManager.THERMAL_STATUS_MODERATE) {
-                toast("The phone is getting hot. Long 4K or slow-motion recordings may stop.")
             }
+            message?.let { toast(it) }
         }
         runCatching { pm.addThermalStatusListener(mainExec, l); thermalListener = l }
     }
@@ -478,25 +470,22 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
 
     // ───────────────────────── enumerasi ─────────────────────────
 
+    /** Raw facts of every camera; the Rust core drops depth-only sensors and works out the 35 mm focal length. */
     private fun buildLenses(p: ProcessCameraProvider): List<LensOption> =
-        p.availableCameraInfos.mapNotNull { info ->
+        Core.lenses(p.availableCameraInfos.mapNotNull { info ->
             runCatching {
                 val c = Camera2CameraInfo.from(info)
                 val caps = c.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-                // Depth-only auxiliary sensors (ToF, etc.) lack BACKWARD_COMPATIBLE and cannot do normal
-                // photo/video; some devices expose them as extra camera IDs, so they must be filtered out
-                // here rather than assumed to already be excluded.
-                if (!caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)) return@mapNotNull null
-                val facing = c.getCameraCharacteristic(CameraCharacteristics.LENS_FACING)
-                val fl = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    ?.firstOrNull()
                 val sensor = c.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-                val eq = if (fl != null && sensor != null) {
-                    fl * 43.27f / hypot(sensor.width, sensor.height)
-                } else 0f
-                LensOption(c.cameraId, facing == CameraMetadata.LENS_FACING_FRONT, eq)
+                Core.camFacts(
+                    id = c.cameraId,
+                    front = c.getCameraCharacteristic(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT,
+                    compat = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE),
+                    focal = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS),
+                    sensorW = sensor?.width, sensorH = sensor?.height,
+                )
             }.getOrNull()
-        }
+        })
 
     private fun baseSelector(s: CamUi): CameraSelector {
         // QR always uses the main rear camera unless flipped to the front (GrapheneOS does the same)
@@ -769,7 +758,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
             scopeAnalyzer.peaking = s.scope.peaking
             scopeAnalyzer.mirror = cam.cameraInfo.lensFacing == CameraSelector.LENS_FACING_FRONT
             lastGood = ui.value
-            // Senter menyala terus hanya di VIDEO/QR; di FOTO/PRO memakai flash mode
+            // The torch stays on only in VIDEO/QR; PHOTO/PRO use the flash mode
             // enableTorch on a camera with no flash unit (e.g. most front cameras) fails silently; guard it.
             if (cam.cameraInfo.hasFlashUnit()) {
                 cam.cameraControl.enableTorch(s.torch && (s.mode.isVideo || s.mode == Mode.QR))
@@ -787,7 +776,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         } catch (e: Exception) {
             if (unbound) dropHandles()
             toast("Failed to open camera: ${e.message}")
-            return true // jangan coba ulang
+            return true // do not retry
         }
     }
 
@@ -1251,38 +1240,30 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         zoomLive = cam.cameraInfo.zoomState.also { it.observeForever(obs) }
     }
 
+    /** Raw Camera2 values of the bound camera; the Rust core turns them into safe, ordered PRO ranges. */
     private fun readRanges(cam: Camera): ManualRanges {
         val c = Camera2CameraInfo.from(cam.cameraInfo)
         val iso = c.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val exp = c.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        val minFocus = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val caps = c.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-        val awb = c.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
-        val ois = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-            ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
-        val apertures = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
-            ?.toList()?.distinct()?.sorted() ?: emptyList()
         val es = cam.cameraInfo.exposureState
-        return ManualRanges(
-            manualSensor = iso != null && exp != null &&
-                caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
-            isoMin = iso?.lower ?: 100,
-            isoMax = iso?.upper ?: 100,
-            expMinNs = exp?.lower ?: 1_000_000L,
-            // Batasi 1 dtk agar preview tetap lancar
-            expMaxNs = min(exp?.upper ?: 1_000_000_000L, 1_000_000_000L),
-            minFocusDiopter = minFocus,
+        return Core.manualRanges(
+            iso = iso?.let { intArrayOf(it.lower, it.upper) },
+            exp = exp?.let { longArrayOf(it.lower, it.upper) },
+            minFocus = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE),
+            manualSensor = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
+            awb = c.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES),
+            apertures = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES),
+            ois = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
             evMin = es.exposureCompensationRange.lower,
             evMax = es.exposureCompensationRange.upper,
             evStep = es.exposureCompensationStep.toFloat(),
             evSupported = es.isExposureCompensationSupported,
-            awbModes = awb.toList(),
-            apertures = apertures,
-            ois = ois,
         )
     }
 
-    // ───────────────────────── kontrol manual ─────────────────────────
+    // ───────────────────────── manual controls ─────────────────────────
 
     private fun applyManual() {
         val cam = camera ?: return
@@ -1394,7 +1375,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         if (!sc.histogram && !sc.zebra && !sc.peaking) scopeFrame.value = null
     }
 
-    // ───────────────────────── kontrol umum ─────────────────────────
+    // ───────────────────────── general controls ─────────────────────────
 
     fun setMode(m: Mode) {
         if (recording != null || hs.isRecording || lapse.isRecording || m == ui.value.mode) return
@@ -1442,11 +1423,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     fun setMic(on: Boolean) { ui.update { it.copy(video = it.video.copy(mic = on)) } }
 
     fun cycleFlash() {
-        val next = when (ui.value.flash) {
-            ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
-            ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
-            else -> ImageCapture.FLASH_MODE_OFF
-        }
+        val next = Core.nextFlash(ui.value.flash)   // off → auto → on
         ui.update { it.copy(flash = next) }
         imageCapture?.flashMode = next
     }
@@ -1460,8 +1437,8 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
     /** Cameras with no physical flash (typically front cameras) get a screen-as-flash toggle instead. */
     fun toggleScreenFlash() { ui.update { it.copy(screenFlash = !it.screenFlash) } }
 
-    fun cycleTimer() { ui.update { it.copy(timer = when (it.timer) { 0 -> 3; 3 -> 10; else -> 0 }) } }
-    fun cycleBurst() { ui.update { it.copy(burst = when (it.burst) { 1 -> 3; 3 -> 5; 5 -> 10; else -> 1 }) } }
+    fun cycleTimer() { ui.update { it.copy(timer = Core.nextTimer(it.timer)) } }
+    fun cycleBurst() { ui.update { it.copy(burst = Core.nextBurst(it.burst)) } }
 
     fun setZoom(ratio: Float) {
         val z = ui.value
@@ -1479,17 +1456,18 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         // Like stock camera apps: the tapped point holds focus and brightness until the phone is turned to a
         // new scene, then everything goes back to fully automatic (see watchSceneChange). Without a gyroscope
         // the tap is released after 5 s instead.
-        val hasGyro = gyro != null
+        val hasGyro = gyro != null && Native.loaded
+        val holdS = Core.tapHoldSeconds(hasGyro)
         cam.cameraControl.startFocusAndMetering(
             FocusMeteringAction.Builder(point)
-                .setAutoCancelDuration(if (hasGyro) TAP_HOLD_MAX_S else 5L, TimeUnit.SECONDS).build()
+                .setAutoCancelDuration(holdS, TimeUnit.SECONDS).build()
         )
         ui.update { it.copy(focusRing = FocusRing(x, y, System.nanoTime())) }
         if (hasGyro) watchSceneChange()
         // When the hold ends on its own, hide the focus box and go back to automatic brightness too
         tapTimeout?.cancel()
         tapTimeout = scope.launch {
-            delay((if (hasGyro) TAP_HOLD_MAX_S else 5L) * 1000)
+            delay(holdS * 1000)
             releaseTapMetering(force = true)
         }
     }
@@ -1509,13 +1487,11 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         var lastNs = 0L
         val l = object : android.hardware.SensorEventListener {
             override fun onSensorChanged(e: android.hardware.SensorEvent) {
-                if (lastNs != 0L) {
-                    val dt = (e.timestamp - lastNs) / 1e9
-                    val w = kotlin.math.sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble())
-                    if (w > GYRO_NOISE_RAD_S) turned += w * dt   // ignore sensor noise and hand tremor
-                }
+                if (e.values.size < 3 || turned.isInfinite()) return
+                // Rust adds up the turning, ignoring sensor noise and hand tremor (device.rs)
+                if (lastNs != 0L) turned = Native.sceneStep(turned, e.timestamp - lastNs, e.values[0], e.values[1], e.values[2])
                 lastNs = e.timestamp
-                if (turned >= SCENE_TURN_RAD) {
+                if (turned.isInfinite()) {
                     val me = this
                     mainHandler.post { if (sceneListener === me) releaseTapMetering() }
                 }
@@ -1586,7 +1562,7 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
         ui.update { it.copy(qr = QrHit(text, format)) }
     }
 
-    // ───────────────────────── pengambilan gambar/video ─────────────────────────
+    // ───────────────────────── photo and video capture ─────────────────────────
 
     private fun toggleTimelapse() {
         if (lapse.isRecording) { stopTimelapse(); return }
@@ -1711,10 +1687,10 @@ class CameraEngine(private val app: Application, private val prefs: Prefs) {
 
     /** Frame-rate range for NIGHT: the one that allows the slowest frames (longest exposure). */
     private fun nightFpsRange(info: androidx.camera.core.CameraInfo): Range<Int>? = runCatching {
-        Camera2CameraInfo.from(info)
+        val all = Camera2CameraInfo.from(info)
             .getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.filter { it.upper >= 15 }
-            ?.minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
+            ?: return@runCatching null
+        Core.nightFps(all.map { intArrayOf(it.lower, it.upper) })?.let { Range(it[0], it[1]) }
     }.getOrNull()
 
     /**
