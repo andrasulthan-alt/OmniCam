@@ -35,9 +35,23 @@ check() {
 shot() { adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
 
 # Tap a UI element by its text or accessibility label (Compose exposes both to UI Automator)
+# Reads the screen's UI tree. On a busy emulator UI Automator sometimes gives up ("could not get
+# idle state") and writes nothing, so it is retried; the last error is logged if it never works.
+dump_ui() {
+  local i err
+  for i in 1 2 3 4; do
+    adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1
+    err=$(adb shell uiautomator dump /sdcard/ui.xml 2>&1)
+    adb shell cat /sdcard/ui.xml > "$OUT/ui.xml" 2>/dev/null
+    if grep -q "<node" "$OUT/ui.xml" 2>/dev/null; then return 0; fi
+    sleep 2
+  done
+  log "UI dump failed: $err"
+  return 1
+}
+
 tap() {
-  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
-  adb shell cat /sdcard/ui.xml > "$OUT/ui.xml" 2>/dev/null
+  dump_ui
   local xy
   xy=$(python3 - "$1" "$OUT/ui.xml" <<'PY'
 import re, sys
