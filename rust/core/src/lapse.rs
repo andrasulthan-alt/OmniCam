@@ -356,6 +356,73 @@ pub fn copy_plane(
     }
 }
 
+/// Output frame rate of a time-lapse clip.
+pub const OUTPUT_FPS: i64 = 30;
+/// Real time between kept frames at the start: 2 frames per second of real time = 15× speed.
+pub const START_INTERVAL_MS: i64 = 500;
+/// The clip may grow to 40 s; then every other frame is dropped (back to 20 s) and the interval doubles.
+pub const MAX_FRAMES: i64 = 40 * OUTPUT_FPS;
+/// The interval stops doubling at one frame per hour.
+const MAX_INTERVAL_MS: i64 = 3_600_000;
+
+/// Speed factor of a time-lapse taken every `interval_ms`.
+pub fn speed(interval_ms: i64) -> i64 {
+    interval_ms.clamp(1, MAX_INTERVAL_MS) * OUTPUT_FPS / 1000
+}
+
+/// Whether the camera frame arriving at `now_ms` is kept, and the new reference time. Kept frames
+/// follow an even rhythm (late arrivals do not add up), but after a long gap the rhythm restarts.
+pub fn due(now_ms: i64, last_ms: i64, interval_ms: i64) -> (bool, i64) {
+    let interval = interval_ms.clamp(1, MAX_INTERVAL_MS);
+    if last_ms == 0 || now_ms < last_ms {
+        return (true, now_ms);
+    }
+    let gap = now_ms - last_ms;
+    if gap < interval {
+        (false, last_ms)
+    } else if gap >= 2 * interval {
+        (true, now_ms)
+    } else {
+        (true, last_ms + interval)
+    }
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Decimate {
+    /// Drop every other stored frame (keep indices 0, 2, 4 ...)
+    pub drop_odd: bool,
+    pub limit: i64,
+    pub interval_ms: i64,
+    pub speed: i64,
+}
+
+/// Called after each kept frame. When the clip is full, halve it and double the interval. If the
+/// encoder did not make every frame a key frame, frames cannot be dropped: the clip is allowed to
+/// grow another 40 s instead (otherwise the interval would double after every frame).
+pub fn decimate(kept: i64, limit: i64, all_key_frames: bool, interval_ms: i64) -> Decimate {
+    let interval = interval_ms.clamp(1, MAX_INTERVAL_MS);
+    let limit = limit.max(2);
+    if kept < limit {
+        return Decimate {
+            drop_odd: false,
+            limit,
+            interval_ms: interval,
+            speed: speed(interval),
+        };
+    }
+    let interval = (interval * 2).min(MAX_INTERVAL_MS);
+    Decimate {
+        drop_odd: all_key_frames,
+        limit: if all_key_frames {
+            limit
+        } else {
+            limit.saturating_add(MAX_FRAMES)
+        },
+        interval_ms: interval,
+        speed: speed(interval),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -730,5 +797,49 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn schedule_keeps_an_even_rhythm() {
+        // first frame is always kept
+        assert_eq!(due(10_000, 0, 500), (true, 10_000));
+        assert_eq!(due(10_300, 10_000, 500), (false, 10_000));
+        // a late frame keeps the rhythm (next due at 11 000, not 11 040)
+        assert_eq!(due(10_540, 10_000, 500), (true, 10_500));
+        // after a long gap the rhythm restarts
+        assert_eq!(due(13_000, 10_000, 500), (true, 13_000));
+        // clock going backwards never blocks recording
+        assert_eq!(due(5_000, 10_000, 500), (true, 5_000));
+        assert_eq!(speed(START_INTERVAL_MS), 15);
+    }
+
+    #[test]
+    fn decimation_halves_the_clip_and_doubles_the_speed() {
+        let d = decimate(MAX_FRAMES - 1, MAX_FRAMES, true, 500);
+        assert!(!d.drop_odd);
+        assert_eq!(d.speed, 15);
+        let d = decimate(MAX_FRAMES, MAX_FRAMES, true, 500);
+        assert_eq!(
+            d,
+            Decimate {
+                drop_odd: true,
+                limit: MAX_FRAMES,
+                interval_ms: 1000,
+                speed: 30
+            }
+        );
+        // encoder without all key frames: grow the limit instead
+        let d = decimate(MAX_FRAMES, MAX_FRAMES, false, 1000);
+        assert!(!d.drop_odd);
+        assert_eq!(d.limit, 2 * MAX_FRAMES);
+        assert_eq!(d.speed, 60);
+        // never overflows, however long it runs
+        let mut iv = 500;
+        for _ in 0..100 {
+            iv = decimate(10, 10, true, iv).interval_ms;
+        }
+        assert_eq!(iv, 3_600_000);
+        let d = decimate(i64::MAX, i64::MAX, false, i64::MAX);
+        assert!(d.limit > 0 && d.speed > 0);
     }
 }

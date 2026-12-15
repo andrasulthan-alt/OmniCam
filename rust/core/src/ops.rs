@@ -2,7 +2,7 @@
 //! One entry point for the Android side: `call("module.name", json) -> json`. Pixel work has its
 //! own functions in the JNI layer (no JSON for image data).
 
-use crate::{format, lapse, manual, merge, orient, privacy, video};
+use crate::{device, format, inspect, lapse, manual, merge, orient, privacy, storage, video};
 use serde_json::{json, Value};
 
 fn s(v: &Value, k: &str) -> String {
@@ -19,6 +19,15 @@ fn f(v: &Value, k: &str) -> f64 {
 }
 fn b(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+/// Deserialises the whole argument object; missing fields take their defaults, bad input gives None.
+fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
+    serde_json::from_value(v.clone()).ok()
+}
+fn list<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Vec<T> {
+    v.get(k)
+        .and_then(|x| serde_json::from_value(x.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Runs `op` with JSON `args`. Errors come back as {"error": "..."}; never panics on bad input.
@@ -143,6 +152,59 @@ pub fn call(op: &str, args: &str) -> String {
             json!({ "frames": frames, "ev": ev, "night": night })
         }
 
+        "camera.lenses" => json!(device::lenses(&list::<device::CamFacts>(&a, "cams"))),
+        "camera.manual_ranges" => match parse::<device::RangeFacts>(&a) {
+            Some(r) => json!(device::manual_ranges(&r)),
+            None => json!(device::manual_ranges(&device::RangeFacts::default())),
+        },
+        "camera.night_fps" => json!(device::night_fps(&list::<[i32; 2]>(&a, "ranges"))),
+        "camera.high_speed" => json!(device::high_speed(&list::<device::HsSize>(&a, "sizes"))),
+        "camera.high_speed_profile" => json!(device::high_speed_profile(i(&a, "h") as i32)),
+        "camera.thermal" => json!(device::thermal(
+            i(&a, "last") as i32,
+            i(&a, "status") as i32,
+            b(&a, "recording")
+        )),
+        "camera.next_timer" => json!(device::next_timer(i(&a, "t") as i32)),
+        "camera.next_burst" => json!(device::next_burst(i(&a, "n") as i32)),
+        "camera.next_flash" => json!(device::next_flash(i(&a, "mode") as i32)),
+        "camera.tap_hold_s" => json!(device::tap_hold_s(b(&a, "gyro"))),
+
+        "inspect.report" => match parse::<inspect::Facts>(&a) {
+            Some(facts) => json!(inspect::report(&facts)),
+            None => json!({ "error": "bad camera facts" }),
+        },
+
+        "lapse.start" => json!({
+            "interval": lapse::START_INTERVAL_MS,
+            "limit": lapse::MAX_FRAMES,
+            "fps": lapse::OUTPUT_FPS,
+            "speed": lapse::speed(lapse::START_INTERVAL_MS),
+        }),
+        "lapse.due" => {
+            let (capture, last) = lapse::due(i(&a, "now"), i(&a, "last"), i(&a, "interval"));
+            json!({ "capture": capture, "last": last })
+        }
+        "lapse.decimate" => json!(lapse::decimate(
+            i(&a, "kept"),
+            i(&a, "limit"),
+            b(&a, "all_key"),
+            i(&a, "interval")
+        )),
+
+        "storage.stamp" => json!(storage::stamp(parse(&a).unwrap_or_default())),
+        "storage.exif_time" => json!(storage::exif_time(parse(&a).unwrap_or_default())),
+        "storage.exif_orientation" => json!(storage::exif_orientation(
+            i(&a, "rotation").clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            b(&a, "mirror")
+        )),
+        "storage.file_name" => json!(storage::file_name(
+            &s(&a, "prefix"),
+            &s(&a, "stamp"),
+            &s(&a, "suffix"),
+            &s(&a, "ext")
+        )),
+
         _ => json!({ "error": format!("unknown op {op}") }),
     };
     out.to_string()
@@ -228,6 +290,24 @@ mod tests {
         "privacy.scrub_tags",
         "privacy.output_allowed",
         "night.plan",
+        "camera.lenses",
+        "camera.manual_ranges",
+        "camera.night_fps",
+        "camera.high_speed",
+        "camera.high_speed_profile",
+        "camera.thermal",
+        "camera.next_timer",
+        "camera.next_burst",
+        "camera.next_flash",
+        "camera.tap_hold_s",
+        "inspect.report",
+        "lapse.start",
+        "lapse.due",
+        "lapse.decimate",
+        "storage.stamp",
+        "storage.exif_time",
+        "storage.file_name",
+        "storage.exif_orientation",
     ];
 
     #[test]
@@ -272,6 +352,52 @@ mod tests {
             "mean_luma",
             "ev_supported",
             "own_package",
+            "cams",
+            "ranges",
+            "sizes",
+            "last",
+            "status",
+            "recording",
+            "t",
+            "n",
+            "gyro",
+            "now",
+            "interval",
+            "kept",
+            "limit",
+            "all_key",
+            "prefix",
+            "stamp",
+            "suffix",
+            "ext",
+            "y",
+            "mo",
+            "d",
+            "mi",
+            "s",
+            "focal",
+            "caps",
+            "physical",
+            "exp",
+            "min_focus",
+            "manual_sensor",
+            "awb",
+            "apertures",
+            "ois",
+            "ev",
+            "ev_step",
+            "pixels",
+            "zoom",
+            "flash",
+            "eis",
+            "preview_stab",
+            "max_jpeg",
+            "max_raw",
+            "high_speed_fps",
+            "extensions",
+            "facing",
+            "level",
+            "mirror",
         ];
         let values = [
             "null",
@@ -292,6 +418,9 @@ mod tests {
             "[1,2,null]",
             "{}",
             "{\"fps\":60}",
+            "[[1,2],[3,4]]",
+            "[{\"id\":\"0\",\"compat\":true,\"w\":1,\"h\":1,\"ranges\":[[120,120]]}]",
+            "[1e40,-1e40]",
         ];
         for op in OPS {
             for args in ["", "null", "[]", "{", "\"x\"", "{}"] {
@@ -423,6 +552,93 @@ mod tests {
         assert_eq!(
             call("orient.rotation_for", r#"{"deg":2147483647,"current":0}"#),
             "3"
+        );
+    }
+
+    #[test]
+    fn new_ops_answer_in_the_shapes_core_kt_reads() {
+        let v = |op: &str, args: &str| -> Value { serde_json::from_str(&call(op, args)).unwrap() };
+        let l = v(
+            "camera.lenses",
+            r#"{"cams":[{"id":"0","front":false,"compat":true,"focal":[5.4],"sensor":[7.0,5.3]},{"id":"5","compat":false}]}"#,
+        );
+        assert_eq!(l.as_array().unwrap().len(), 1);
+        assert!(l[0]["eq_mm"].as_f64().unwrap() > 20.0);
+        assert_eq!(l[0]["id"], "0");
+        let m = v(
+            "camera.manual_ranges",
+            r#"{"iso":[50,3200],"exp":[1000,2000000000],"manual_sensor":true,"ev":[-24,24],"ev_step":0.1666,"ev_supported":true,"awb":[1,2],"apertures":[1.8],"ois":true,"min_focus":10}"#,
+        );
+        for k in [
+            "manual_sensor",
+            "iso_min",
+            "iso_max",
+            "exp_min_ns",
+            "exp_max_ns",
+            "min_focus_diopter",
+            "ev_min",
+            "ev_max",
+            "ev_step",
+            "ev_supported",
+            "awb_modes",
+            "apertures",
+            "ois",
+        ] {
+            assert!(!m[k].is_null(), "{k}");
+        }
+        assert_eq!(m["exp_max_ns"], 1_000_000_000);
+        assert_eq!(
+            v("camera.night_fps", r#"{"ranges":[[15,30],[7,30]]}"#),
+            serde_json::json!([7, 30])
+        );
+        assert!(v("camera.night_fps", r#"{"ranges":[]}"#).is_null());
+        let hs = v(
+            "camera.high_speed",
+            r#"{"sizes":[{"w":1280,"h":720,"ranges":[[240,240],[30,240]]}]}"#,
+        );
+        assert_eq!(hs[0]["fps"], serde_json::json!([240]));
+        let t = v(
+            "camera.thermal",
+            r#"{"last":2,"status":3,"recording":true}"#,
+        );
+        assert_eq!(t["stop"], true);
+        assert!(t["message"].is_string());
+        assert!(v("camera.thermal", r#"{"last":-1,"status":3}"#)["message"].is_null());
+        assert_eq!(v("camera.next_timer", r#"{"t":3}"#), 10);
+        assert_eq!(v("camera.tap_hold_s", r#"{"gyro":true}"#), 60);
+        let r = v("inspect.report", r#"{"id":"0","facing":1,"caps":[0]}"#);
+        assert!(r["title"].is_string());
+        assert!(r["rows"][0][0].is_string() && r["rows"][0][1].is_string());
+        let st = v("lapse.start", "{}");
+        assert_eq!(
+            (st["interval"].as_i64(), st["speed"].as_i64()),
+            (Some(500), Some(15))
+        );
+        let d = v("lapse.due", r#"{"now":10540,"last":10000,"interval":500}"#);
+        assert_eq!(
+            (d["capture"].as_bool(), d["last"].as_i64()),
+            (Some(true), Some(10500))
+        );
+        let d = v(
+            "lapse.decimate",
+            r#"{"kept":1200,"limit":1200,"all_key":true,"interval":500}"#,
+        );
+        assert_eq!(d["drop_odd"], true);
+        assert_eq!(d["interval_ms"], 1000);
+        assert_eq!(d["speed"], 30);
+        assert_eq!(
+            v(
+                "storage.stamp",
+                r#"{"y":2026,"mo":12,"d":15,"h":10,"mi":27,"s":3,"ms":5}"#
+            ),
+            "20261215_102703_005"
+        );
+        assert_eq!(
+            v(
+                "storage.file_name",
+                r#"{"prefix":"IMG","stamp":"1","suffix":"NIGHT","ext":"jpg"}"#
+            ),
+            "IMG_1_NIGHT.jpg"
         );
     }
 }
