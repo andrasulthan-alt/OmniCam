@@ -13,8 +13,8 @@ android {
         applicationId = "app.omnicam"
         minSdk = 30          // Android 11+: zoom ratio API, MediaStore relative path, modern Camera2
         targetSdk = 37
-        versionCode = 28
-        versionName = "0.6.1"
+        versionCode = 29
+        versionName = "0.6.2"
         // The emulator smoke test (-Pomnicam.emulator=true) builds one APK that also runs on x86_64.
         if (emulatorBuild) {
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
@@ -82,6 +82,14 @@ android {
     }
 }
 
+// Kotlin's runtime null checks on parameters and Java return values add code to every function;
+// Kotlin's own type checks already cover OmniCam's code, so they are left out of the APK.
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.addAll("-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions")
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
@@ -93,7 +101,8 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.foundation)
-    implementation(libs.androidx.compose.material3)
+    // Only the touch ripple; the few components OmniCam uses are its own (ui/Basics.kt), not Material 3
+    implementation(libs.androidx.compose.material.ripple)
 
     implementation(libs.bundles.camerax)
 }
