@@ -224,12 +224,6 @@ object Core {
         raw("lapse.start")?.let { runCatching { JSONObject(it).let { o -> LapseStart(o.getLong("interval"), o.getInt("limit"), o.getInt("fps"), o.getInt("speed")) } }.getOrNull() }
             ?: LapseStart(500L, 1200, 30, 15)
 
-    /** Whether the frame arriving at [now] is kept, and the new reference time. */
-    fun lapseDue(now: Long, last: Long, intervalMs: Long): Pair<Boolean, Long> =
-        raw("lapse.due", obj("now" to now, "last" to last, "interval" to intervalMs))
-            ?.let { runCatching { JSONObject(it).let { o -> o.getBoolean("capture") to o.getLong("last") } }.getOrNull() }
-            ?: (true to now)
-
     fun lapseDecimate(kept: Int, limit: Int, allKey: Boolean, intervalMs: Long): Decimate =
         raw("lapse.decimate", obj("kept" to kept, "limit" to limit, "all_key" to allKey, "interval" to intervalMs))
             ?.let { runCatching { JSONObject(it).let { o -> Decimate(o.getBoolean("drop_odd"), o.getInt("limit"), o.getLong("interval_ms"), o.getInt("speed")) } }.getOrNull() }

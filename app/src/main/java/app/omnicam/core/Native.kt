@@ -23,6 +23,9 @@ object Native {
         rotation: Int, flags: Int, hist: IntArray, overlay: IntArray?,
     ): Boolean
 
+    /** Time-lapse rhythm: new reference time if the frame at [nowMs] is kept, else -1. */
+    @JvmStatic external fun lapseDue(nowMs: Long, lastMs: Long, intervalMs: Long): Long
+
     /** One gyroscope sample for the tap-to-focus hold; infinity once the phone faces a new scene. */
     @JvmStatic external fun sceneStep(turned: Double, dtNs: Long, x: Float, y: Float, z: Float): Double
 
