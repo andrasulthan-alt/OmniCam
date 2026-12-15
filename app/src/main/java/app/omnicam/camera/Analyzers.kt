@@ -27,6 +27,10 @@ class ScopeAnalyzer(private val onFrame: (ScopeFrame) -> Unit) : ImageAnalysis.A
 
     private var lastEmit = 0L
     private var pixels = IntArray(0)
+    // Overlay bitmaps are reused in turn instead of a new one ~16 times a second: the screen draws
+    // one while the next is filled, and a bitmap is only written again two frames later.
+    private val ring = arrayOfNulls<Bitmap>(3)
+    private var slot = 0
 
     override fun analyze(image: ImageProxy) {
         try {
@@ -51,7 +55,12 @@ class ScopeAnalyzer(private val onFrame: (ScopeFrame) -> Unit) : ImageAnalysis.A
                 rot, flags, hist, if (wantOverlay) pixels else null,
             )
             val overlay = if (wantOverlay && any) {
-                Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888).asImageBitmap()
+                val i = slot
+                slot = (slot + 1) % ring.size
+                val bmp = ring[i]?.takeIf { it.width == outW && it.height == outH }
+                    ?: Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { ring[i] = it }
+                bmp.setPixels(pixels, 0, outW, 0, 0, outW, outH)
+                bmp.asImageBitmap()
             } else null
             onFrame(ScopeFrame(hist, overlay))
         } catch (_: Exception) {

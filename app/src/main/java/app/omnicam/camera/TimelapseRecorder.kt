@@ -124,10 +124,12 @@ class TimelapseRecorder(private val ctx: Context) : ImageAnalysis.Analyzer {
         try {
             if (!isRecording || failed != null || cache == null) return
             val now = SystemClock.elapsedRealtime()
-            // Even rhythm (late frames must not add up), resynced after a long gap: decided in Rust
-            val (keep, last) = Core.lapseDue(now, lastCaptureAt, intervalMs)
-            if (!keep) return
-            lastCaptureAt = last
+            // Even rhythm (late frames must not add up), resynced after a long gap: decided in Rust,
+            // with a direct call because this runs for every camera frame
+            if (!Native.loaded) error("OmniCam's image library is missing; please reinstall the app")
+            val next = Native.lapseDue(now, lastCaptureAt, intervalMs)
+            if (next < 0) return
+            lastCaptureAt = next
             val c = codec ?: createEncoder(image) ?: return
             val y = image.planes[0]
             val packed = Native.lapseAnalyze(stab, y.buffer, y.rowStride, image.width, image.height)
