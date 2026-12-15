@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam.model
 
@@ -70,7 +70,7 @@ fun formatShutter(ns: Long): String = Core.shutter(ns)
 data class LensOption(
     val id: String,
     val front: Boolean,
-    /** Ekuivalen 35mm dalam mm; 0 jika tidak diketahui */
+    /** 35 mm equivalent focal length; 0 when unknown */
     val eqMm: Float,
 ) {
     val label: String = Core.lensLabel(id, eqMm)
@@ -81,7 +81,7 @@ data class ManualState(
     val iso: Int = 100,
     val exposureNs: Long = 16_000_000L,
     val focusManual: Boolean = false,
-    /** 0 = tak hingga, minFocusDiopter = terdekat */
+    /** 0 = infinity, minFocusDiopter = closest */
     val focusDiopter: Float = 0f,
     val awbMode: Int = CaptureRequest.CONTROL_AWB_MODE_AUTO,
     val evIndex: Int = 0,
@@ -142,7 +142,7 @@ data class VideoUi(
 data class FocusRing(val x: Float, val y: Float, val stamp: Long)
 data class QrHit(val text: String, val format: String)
 
-/** Nilai hidup dari sensor (ISO, rana, fokus) — dipisah agar tidak merekomposisi seluruh UI. */
+/** Live sensor values (ISO, shutter, focus), kept apart so they do not recompose the whole UI. */
 data class Readout(val iso: Int = 0, val expNs: Long = 0L, val focusDiopter: Float = 0f, val aperture: Float = 0f)
 
 data class CamUi(
