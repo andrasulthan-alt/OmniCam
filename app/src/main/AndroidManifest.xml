@@ -5,9 +5,9 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- Diminta hanya saat merekam video dengan mikrofon aktif -->
+    <!-- Asked for only when recording video with the microphone on -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- Diminta hanya jika geotag diaktifkan; default MATI -->
+    <!-- Asked for only when geotagging is turned on; off by default -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
@@ -38,7 +38,7 @@
                 <action android:name="android.media.action.VIDEO_CAMERA" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
-            <!-- Dipakai app lain (chat, dokumen, dll.) untuk meminta satu foto/video -->
+            <!-- Used by other apps (chat, documents, ...) to ask for one photo or video -->
             <intent-filter>
                 <action android:name="android.media.action.IMAGE_CAPTURE" />
                 <category android:name="android.intent.category.DEFAULT" />
