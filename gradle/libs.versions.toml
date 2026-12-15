@@ -19,7 +19,7 @@ androidx-exifinterface = { module = "androidx.exifinterface:exifinterface", vers
 androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
 androidx-compose-ui = { module = "androidx.compose.ui:ui" }
 androidx-compose-foundation = { module = "androidx.compose.foundation:foundation" }
-androidx-compose-material3 = { module = "androidx.compose.material3:material3" }
+androidx-compose-material-ripple = { module = "androidx.compose.material:material-ripple" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 
 androidx-camera-core = { module = "androidx.camera:camera-core", version.ref = "camerax" }
