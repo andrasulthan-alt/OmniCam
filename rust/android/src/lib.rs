@@ -182,6 +182,22 @@ pub extern "system" fn Java_app_omnicam_core_Native_scope<'l>(
     b(any)
 }
 
+/// Time-lapse rhythm for one camera frame (see `lapse::due`): no JSON, it runs for every frame.
+/// Returns the new reference time when the frame is kept, or -1 when it is skipped.
+#[no_mangle]
+pub extern "system" fn Java_app_omnicam_core_Native_lapseDue<'l>(
+    _env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    now_ms: jlong,
+    last_ms: jlong,
+    interval_ms: jlong,
+) -> jlong {
+    guard(now_ms, || match lapse::due(now_ms, last_ms, interval_ms) {
+        (true, last) => last,
+        (false, _) => -1,
+    })
+}
+
 /// One gyroscope sample for the tap-to-focus hold (see `device::scene_step`): no JSON, it runs for
 /// every sensor event. Returns the turning so far, or infinity once the phone faces a new scene.
 #[no_mangle]
