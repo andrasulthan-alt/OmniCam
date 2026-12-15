@@ -4,6 +4,7 @@
 package app.omnicam.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,14 +13,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,21 +44,14 @@ val PanelBg = Color(0xB3000000)
 /** Dot-matrix display face (Doto, SIL OFL 1.1), subset to Latin + digits to stay small. */
 val Dot = FontFamily(Font(R.font.doto))
 
+/** White text and a white touch ripple on OmniCam's black UI (no Material library needed). */
 @Composable
 fun OmniTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = Accent,
-            onPrimary = Color.White,
-            secondaryContainer = Color(0xFF2A2A2A),
-            background = Color.Black,
-            surface = Color(0xFF0E0E0E),
-            onSurface = Color.White,
-        ),
-    ) {
-        // Text without an explicit color (e.g. screen titles) is white, not black-on-black
-        CompositionLocalProvider(LocalContentColor provides Color.White, content = content)
-    }
+    CompositionLocalProvider(
+        LocalContentColor provides Color.White,
+        LocalIndication provides OmniRipple,
+        content = content,
+    )
 }
 
 @Composable

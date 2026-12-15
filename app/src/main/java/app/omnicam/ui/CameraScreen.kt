@@ -45,9 +45,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalView
@@ -146,7 +143,6 @@ fun CameraScreen(
     // True from the moment a second finger touches until all fingers lift: the finger left after a
     // pinch must not start changing the brightness.
     var multiTouch by remember { mutableStateOf(false) }
-    val snackbar = remember { SnackbarHostState() }
 
     val previewView = remember {
         PreviewView(ctx).apply {
@@ -178,9 +174,6 @@ fun CameraScreen(
     DisposableEffect(owner) {
         engine.attach(owner, previewView)
         onDispose { engine.detach() }
-    }
-    LaunchedEffect(ui.message) {
-        ui.message?.let { snackbar.showSnackbar(it); engine.clearMessage() }
     }
 
     BackHandler(enabled = showInfo) { showInfo = false }
@@ -410,7 +403,7 @@ fun CameraScreen(
             }
         }
 
-        SnackbarHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp))
+        MessageHost(ui.message, onDone = { engine.clearMessage() }, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp))
 
         // Instant screen-as-flash for photo capture on cameras with no physical flash.
         if (screenFlashActive) {
