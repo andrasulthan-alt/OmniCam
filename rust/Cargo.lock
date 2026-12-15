@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "omnicam-android"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "jni",
  "omnicam-core",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "omnicam-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rxing",
  "serde",
