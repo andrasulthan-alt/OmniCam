@@ -23,6 +23,9 @@ object Native {
         rotation: Int, flags: Int, hist: IntArray, overlay: IntArray?,
     ): Boolean
 
+    /** One gyroscope sample for the tap-to-focus hold; infinity once the phone faces a new scene. */
+    @JvmStatic external fun sceneStep(turned: Double, dtNs: Long, x: Float, y: Float, z: Float): Double
+
     @JvmStatic external fun lumaMean(y: ByteBuffer, rowStride: Int, pixelStride: Int, width: Int, height: Int): Float
 
     @JvmStatic external fun qrNew(): Long
