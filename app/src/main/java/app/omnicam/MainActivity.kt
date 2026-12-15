@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam
 
@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
 
     private val vm: CameraViewModel by viewModels()
 
-    /** Permintaan dari app lain (IMAGE_CAPTURE / VIDEO_CAPTURE); null = penggunaan biasa. */
+    /** Request from another app (IMAGE_CAPTURE / VIDEO_CAPTURE); null = normal use. */
     private var request by mutableStateOf<ExternalRequest?>(null)
     private var baselineUri: Uri? = null
 

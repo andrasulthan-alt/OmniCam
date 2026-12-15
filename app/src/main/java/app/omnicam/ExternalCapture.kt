@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam
 
@@ -15,12 +15,12 @@ import android.util.Size
 import androidx.core.content.IntentCompat
 
 /**
- * Mendukung ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE agar OmniCam bisa dipakai app lain
- * (chat, dokumen, form) sebagai kamera sekali-pakai.
+ * Supports ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE so other apps (chat, documents, forms)
+ * can use OmniCam as a one-shot camera.
  *
- *  - Ada EXTRA_OUTPUT : hasil disalin ke URI itu, lalu salinan di DCIM/OmniCam dihapus.
- *  - Foto tanpa output: thumbnail dikembalikan di extra "data" (file asli tetap tersimpan di galeri).
- *  - Video tanpa output: URI video dikembalikan sebagai data.
+ *  - With EXTRA_OUTPUT: the result is copied to that URI, then the copy in DCIM/OmniCam is deleted.
+ *  - Photo without output: a thumbnail is returned in the "data" extra (the full photo stays in the gallery).
+ *  - Video without output: the video URI is returned as data.
  */
 class ExternalRequest(val video: Boolean, val output: Uri?) {
     companion object {
@@ -33,7 +33,7 @@ class ExternalRequest(val video: Boolean, val output: Uri?) {
             }
             val out = IntentCompat.getParcelableExtra(intent, MediaStore.EXTRA_OUTPUT, Uri::class.java)
                 ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-            // Hanya content:// milik app pemanggil. file:// bisa menunjuk ke data pribadi OmniCam sendiri.
+            // Only the caller's own content:// URIs. A file:// URI could point at OmniCam's private data.
             return ExternalRequest(video, out?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT })
         }
 
@@ -72,7 +72,7 @@ class ExternalRequest(val video: Boolean, val output: Uri?) {
 }
 
 object ExternalCapture {
-    /** Jalankan di thread IO. Mengembalikan pasangan (resultCode, intent hasil). */
+    /** Run on an IO thread. Returns (resultCode, result intent). */
     fun buildResult(ctx: Context, saved: Uri, r: ExternalRequest): Pair<Int, Intent> {
         val cr = ctx.contentResolver
         val result = Intent()
