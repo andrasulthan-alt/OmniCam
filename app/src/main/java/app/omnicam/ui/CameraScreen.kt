@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam.ui
 
@@ -303,16 +303,16 @@ fun CameraScreen(
             }
         }
 
-        // ───── Bar atas ─────
+        // ───── Top bar ─────
         TopBar(ui, engine, settings.grid.label, onSettings = { showSettings = true }, onInfo = { showInfo = true },
             modifier = Modifier.align(Alignment.TopCenter), onWhite = whiteLightMode, single = lockedMode != null)
 
-        // ───── Kartu hasil QR ─────
+        // ───── QR result card ─────
         ui.qr?.let { hit ->
             QrCard(hit.text, hit.format, engine, Modifier.align(Alignment.Center).padding(24.dp))
         }
 
-        // ───── Kontrol bawah ─────
+        // ───── Bottom controls ─────
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
@@ -343,7 +343,7 @@ fun CameraScreen(
             // Zoom/lens chips don't apply to the Camera2 slow-motion recorder (fixed high-speed stream)
             if (ui.mode != Mode.QR && !(ui.mode == Mode.SLOWMO && ui.slowMo.camera2)) LensRow(ui, engine)
 
-            // Rana
+            // Shutter
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 24.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -633,7 +633,7 @@ private fun QrCard(text: String, format: String, engine: CameraEngine, modifier:
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(format, color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-        // Isi kode = data tak tepercaya: tampilkan apa adanya, jangan buka otomatis.
+        // Code contents are untrusted data: show them as they are, never open them automatically.
         Text(text, color = Color.White, fontSize = 15.sp, maxLines = 6)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Chip("Copy") {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam.ui
 
@@ -25,9 +25,9 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 
 /**
- * Indikator level horizon. Aplikasi terkunci potret, jadi cukup akselerometer:
- * roll = atan2(x, y). Garis diputar sebesar roll (Compose: positif = searah jarum jam),
- * sehingga tetap sejajar horizon nyata. Disembunyikan saat ponsel hampir datar atau miring > 30°.
+ * Horizon level. The app is locked to portrait, so the accelerometer is enough:
+ * roll = atan2(x, y). The line is turned by the roll (Compose: positive = clockwise), so it stays
+ * parallel to the real horizon. Hidden when the phone lies almost flat or tilts more than 30°.
  */
 @Composable
 fun LevelOverlay(modifier: Modifier = Modifier) {
@@ -65,7 +65,7 @@ fun LevelOverlay(modifier: Modifier = Modifier) {
             drawLine(color, Offset(cx - gap - half, cy), Offset(cx - gap, cy), sw)
             drawLine(color, Offset(cx + gap, cy), Offset(cx + gap + half, cy), sw)
         }
-        // referensi tetap (sejajar layar)
+        // fixed reference (parallel to the screen)
         drawLine(Color.White.copy(alpha = 0.6f), Offset(cx - gap, cy), Offset(cx + gap, cy), 1.dp.toPx())
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam.ui
 
@@ -97,7 +97,7 @@ fun Chip(
     )
 }
 
-/** Slider dengan label + nilai di atasnya. Nilai 0..1 kecuali valueRange diberikan. */
+/** Slider with a label and its value above it. Values are 0..1 unless valueRange is given. */
 @Composable
 fun LabeledSlider(
     label: String,
@@ -142,7 +142,7 @@ fun GridOverlay(type: GridType, modifier: Modifier = Modifier) {
     }
 }
 
-/** Zebra + focus peaking dari ScopeAnalyzer, digambar skala penuh di atas preview. */
+/** Zebra and focus peaking from ScopeAnalyzer, drawn full size over the preview. */
 @Composable
 fun ScopeOverlay(frame: ScopeFrame?, modifier: Modifier = Modifier) {
     val bmp = frame?.overlay ?: return
