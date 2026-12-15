@@ -161,10 +161,13 @@ Output: `app/build/outputs/apk/debug/`.
 ```
 rust/core/src/                # the camera's logic and image processing, testable on any computer
   merge.rs                    # NIGHT: align, merge and tone a burst of frames
-  lapse.rs                    # time-lapse stabilisation, deflicker, frame copies
+  lapse.rs                    # time-lapse schedule, stabilisation, deflicker, frame copies
   qr.rs                       # QR / barcode reading (rxing)
   scope.rs                    # histogram, zebra, focus peaking
   video.rs                    # bitrates, slow-motion settings, fallbacks when the camera refuses
+  device.rs                   # lens list, manual-control ranges, frame rates, heat warnings, tap-to-focus hold
+  inspect.rs                  # camera info report
+  storage.rs                  # file names, EXIF time and orientation
   orient.rs, manual.rs, format.rs, privacy.rs, ops.rs
 rust/android/src/lib.rs       # JNI bridge (libomnicam.so)
 app/src/main/java/app/omnicam/
@@ -176,8 +179,8 @@ app/src/main/java/app/omnicam/
   camera/Analyzers.kt         # hands camera frames to the scope and QR code in Rust
   camera/NightCapture.kt      # collects the NIGHT burst, writes the JPEG
   camera/HighSpeedRecorder.kt # Camera2 constrained high-speed slow-motion recorder
-  camera/TimelapseRecorder.kt # automatic time-lapse: frame sampling, all-intra encoding, uniform thinning
-  camera/CameraInspector.kt   # camera info screen
+  camera/TimelapseRecorder.kt # time-lapse encoder and MP4 writer (schedule and thinning in Rust)
+  camera/CameraInspector.kt   # reads each camera's Camera2 values for the camera info screen
   storage/Storage.kt          # preferences, MediaStore output, EXIF scrubbing, geotagging
   model/Models.kt             # UI state and helpers
   ui/                         # CameraScreen, Panels, Components, SettingsAndInfo, Level, ScreenLight (screen-as-flash),
