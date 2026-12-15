@@ -13,8 +13,8 @@ android {
         applicationId = "app.omnicam"
         minSdk = 30          // Android 11+: zoom ratio API, MediaStore relative path, modern Camera2
         targetSdk = 37
-        versionCode = 27
-        versionName = "0.6.0"
+        versionCode = 28
+        versionName = "0.6.1"
         // The emulator smoke test (-Pomnicam.emulator=true) builds one APK that also runs on x86_64.
         if (emulatorBuild) {
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
