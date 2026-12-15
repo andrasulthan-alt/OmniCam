@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OmniCam — kamera Android gabungan. Kode asli; lihat NOTICE.
+// OmniCam — privacy-first open-source camera. Original code; see NOTICE.
 
 package app.omnicam.storage
 
@@ -20,14 +20,11 @@ import androidx.exifinterface.media.ExifInterface
 import app.omnicam.core.Core
 import app.omnicam.model.GridType
 import kotlinx.coroutines.flow.MutableStateFlow
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 data class Settings(
-    /** Gaya GrapheneOS: hapus lokasi + identitas perangkat dari EXIF JPEG */
+    /** As in GrapheneOS Camera: remove location and device identity from JPEG EXIF */
     val stripMetadata: Boolean = true,
-    /** Gaya Open Camera: tulis lokasi ke foto. Default MATI. */
+    /** As in Open Camera: write the location into photos. Off by default. */
     val geotag: Boolean = false,
     val shutterSound: Boolean = true,
     val volumeShutter: Boolean = true,
@@ -36,7 +33,7 @@ data class Settings(
     /** Off = ~12 MP binned photos like stock apps; on = the sensor's largest size. */
     val fullResolution: Boolean = false,
     val grid: GridType = GridType.OFF,
-    /** Indikator kemiringan horizon (sensor akselerometer) */
+    /** Horizon level indicator (accelerometer) */
     val level: Boolean = true,
 )
 
@@ -77,7 +74,8 @@ class Prefs(context: Context) {
 object MediaOutput {
     private const val DIR = "DCIM/OmniCam"
 
-    fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+    /** Local capture time for file names, e.g. 20261215_102730_123 (format in the Rust core). */
+    fun stamp(): String = Core.stamp()
 
     fun imageOptions(
         ctx: Context,
@@ -88,7 +86,7 @@ object MediaOutput {
         mirror: Boolean,
     ): ImageCapture.OutputFileOptions {
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$stamp.$ext")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, Core.fileName("IMG", stamp, ext = ext))
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
             put(MediaStore.MediaColumns.RELATIVE_PATH, DIR)
         }
@@ -104,9 +102,9 @@ object MediaOutput {
 
     fun videoOptions(ctx: Context, stamp: String): MediaStoreOutputOptions {
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "VID_$stamp")
-            // Wajib: tanpa MIME type, MediaStore menolak insert ke koleksi video
-            // dan CameraX melapor ERROR_INVALID_OUTPUT_OPTIONS (kode 5).
+            put(MediaStore.MediaColumns.DISPLAY_NAME, Core.fileName("VID", stamp))
+            // Required: without a MIME type MediaStore refuses the insert into the video collection
+            // and CameraX reports ERROR_INVALID_OUTPUT_OPTIONS (code 5).
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             put(MediaStore.MediaColumns.RELATIVE_PATH, DIR)
         }
@@ -168,7 +166,7 @@ object MediaOutput {
     fun newPendingVideo(ctx: Context, stamp: String, suffix: String): Pair<Uri, ParcelFileDescriptor>? {
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "VID_${stamp}_$suffix.mp4")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, Core.fileName("VID", stamp, suffix, "mp4"))
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             put(MediaStore.MediaColumns.RELATIVE_PATH, DIR)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -200,7 +198,7 @@ object MediaOutput {
     ): Uri? {
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${stamp}_$suffix.jpg")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, Core.fileName("IMG", stamp, suffix, "jpg"))
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             put(MediaStore.MediaColumns.RELATIVE_PATH, DIR)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -210,23 +208,12 @@ object MediaOutput {
             cr.openOutputStream(uri)?.use { it.write(bytes) } ?: error("cannot open output")
             cr.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
-                // Rotate, then mirror the upright picture (front camera "mirror selfies")
-                val deg = ((rotationDegrees % 360) + 360) % 360
-                val orientation = if (!mirror) when (deg) {
-                    90 -> ExifInterface.ORIENTATION_ROTATE_90
-                    180 -> ExifInterface.ORIENTATION_ROTATE_180
-                    270 -> ExifInterface.ORIENTATION_ROTATE_270
-                    else -> ExifInterface.ORIENTATION_NORMAL
-                } else when (deg) {
-                    90 -> ExifInterface.ORIENTATION_TRANSPOSE
-                    180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
-                    270 -> ExifInterface.ORIENTATION_TRANSVERSE
-                    else -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
+                // Rotate, then mirror the upright picture (front camera "mirror selfies"); tag chosen in Rust
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, Core.exifOrientation(rotationDegrees, mirror).toString())
+                Core.exifTime().takeIf { it.isNotEmpty() }?.let { now ->
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME, now)
                 }
-                exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
-                val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
-                exif.setAttribute(ExifInterface.TAG_DATETIME, now)
                 if (location != null) exif.setGpsInfo(location)
                 exif.saveAttributes()
             }
@@ -241,8 +228,8 @@ object MediaOutput {
     }
 
     /**
-     * Hapus lokasi GPS dan identitas perangkat dari JPEG biasa.
-     * Tidak dijalankan untuk Ultra HDR (menulis ulang EXIF berisiko merusak gain map/MPF).
+     * Removes GPS location and device identity from a normal JPEG.
+     * Not run for Ultra HDR (rewriting EXIF could break the gain map / MPF).
      */
     fun scrub(ctx: Context, uri: Uri, keepGps: Boolean = false) {
         // The list of tags (EXIF names such as "GPSLatitude", "Model") comes from the Rust core
