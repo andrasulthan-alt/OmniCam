@@ -13,9 +13,9 @@
 //! no JNI function is called again once one has left a Java exception pending.
 
 use jni::objects::{JByteArray, JByteBuffer, JClass, JIntArray, JString};
-use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use omnicam_core::{lapse, merge, ops, qr, scope};
+use omnicam_core::{device, lapse, merge, ops, qr, scope};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -180,6 +180,23 @@ pub extern "system" fn Java_app_omnicam_core_Native_scope<'l>(
         }
     }
     b(any)
+}
+
+/// One gyroscope sample for the tap-to-focus hold (see `device::scene_step`): no JSON, it runs for
+/// every sensor event. Returns the turning so far, or infinity once the phone faces a new scene.
+#[no_mangle]
+pub extern "system" fn Java_app_omnicam_core_Native_sceneStep<'l>(
+    _env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    turned: jdouble,
+    dt_ns: jlong,
+    x: jfloat,
+    y: jfloat,
+    z: jfloat,
+) -> jdouble {
+    guard(0.0, || {
+        device::scene_step(turned, dt_ns as f64 / 1e9, x, y, z)
+    })
 }
 
 /// Average brightness (0..255) of a camera luma plane (sparse sample, cheap enough per frame).
